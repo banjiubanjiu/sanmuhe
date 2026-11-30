@@ -395,6 +395,7 @@ function buildMemberFinanceReport({
   ledger = [],
   orders = [],
   reservations = [],
+  signups = [],
   teaProducts = [],
   drinks = [],
   giftBoxPlans = [],
@@ -473,6 +474,15 @@ function buildMemberFinanceReport({
     pushMap(reservationsByOpenid, r._openid, r);
   });
 
+  const signupsByOpenid = new Map();
+  (signups || []).forEach((s) => {
+    if (!s || s.payStatus !== "paid" || s.payMode !== "balance") return;
+    if (String(s.status || "").includes("已取消")) return;
+    if (num(s.total || s.price) <= 0) return;
+    trackMonth(s.paidAt || s.createdAt);
+    pushMap(signupsByOpenid, s._openid, s);
+  });
+
   const availableMonths = Array.from(availableMonthSet).sort();
   const defaultEnd = endMonth || (availableMonths.length ? availableMonths[availableMonths.length - 1] : currentBjtMonth());
   const defaultStart = startMonth || (availableMonths.length ? availableMonths[Math.max(0, availableMonths.length - 4)] : defaultEnd);
@@ -518,13 +528,17 @@ function buildMemberFinanceReport({
     const memberReservations = (reservationsByOpenid.get(openid) || [])
       .slice()
       .sort((a, b) => toMs(a.paidAt || a.createdAt) - toMs(b.paidAt || b.createdAt));
+    const memberSignups = (signupsByOpenid.get(openid) || [])
+      .slice()
+      .sort((a, b) => toMs(a.paidAt || a.createdAt) - toMs(b.paidAt || b.createdAt));
 
     const activityTimes = [
       toMs(member.agreementAcceptedAt || member.createdAt),
       ...memberRecharges.map((r) => toMs(r.paidAt || r.createdAt)),
       ...memberLedger.map((e) => toMs(e.createdAt || e.updatedAt)),
       ...memberOrders.map((o) => toMs(o.paidAt || o.createdAt)),
-      ...memberReservations.map((r) => toMs(r.paidAt || r.createdAt))
+      ...memberReservations.map((r) => toMs(r.paidAt || r.createdAt)),
+      ...memberSignups.map((s) => toMs(s.paidAt || s.createdAt))
     ].filter((t) => t > 0);
     const earliestActivityMs = activityTimes.length ? Math.min(...activityTimes) : 0;
 
@@ -608,6 +622,31 @@ function buildMemberFinanceReport({
           teaCostYuan,
           boxCostYuan,
           costSource: ov && (teaCostYuan !== null || boxCostYuan !== null) ? "override" : "reservation"
+        });
+      });
+
+      // 2b. 余额支付茶事活动报名
+      memberSignups.forEach((s) => {
+        const t = toMs(s.paidAt || s.createdAt);
+        if (t < bounds.startMs || t > bounds.endMs) return;
+        const overrideKey = `signup:${s._id}`;
+        const ov = overrideMap.get(overrideKey) || null;
+        const amount = round2(num(s.total || s.price));
+        const teaCostYuan = ov && optionalNum(ov.teaCostYuan) !== null ? round2(ov.teaCostYuan) : null;
+        const boxCostYuan = ov && optionalNum(ov.boxCostYuan) !== null ? round2(ov.boxCostYuan) : null;
+        consumptions.push({
+          overrideKey,
+          sourceType: "signup",
+          sourceId: s._id,
+          orderNo: s.signupNo || "",
+          date: formatBjtDate(t, "."),
+          timeMs: t,
+          amount,
+          productSummary: (ov && cleanText(ov.productSummary, 160))
+            || `茶事活动(${cleanText(s.title || "活动", 30)})`,
+          teaCostYuan,
+          boxCostYuan,
+          costSource: ov && (teaCostYuan !== null || boxCostYuan !== null) ? "override" : "signup"
         });
       });
 
@@ -718,6 +757,7 @@ function buildWechatCashbookReport({
   recharges = [],
   orders = [],
   reservations = [],
+  signups = [],
   teaProducts = [],
   drinks = [],
   giftBoxPlans = [],
@@ -995,6 +1035,92 @@ function buildWechatCashbookReport({
           boxCostYuan: null,
           costSource: "n/a",
           productSummary: (rov && cleanText(rov.productSummary, 160)) || `退款：${cleanText(res.roomName || "茶室", 30)}`,
+          wxShippingUploaded: true,
+          isOverridden: Boolean(rov)
+        });
+      }
+    }
+  });
+
+  // 4. 微信小程序微信直付活动报名（排除免费和余额支付）
+  (signups || []).forEach((s) => {
+    if (!s || s.payMode !== "wechat") return;
+    const isPaid = s.payStatus === "paid" || s.payStatus === "refunded";
+    if (!isPaid) return;
+    const grossFen = Math.max(0, roundFen(s.total || s.price));
+    if (grossFen <= 0) return;
+
+    const overrideKey = `signup:${s._id}`;
+    const ov = overrideMap.get(overrideKey) || null;
+    const paidDate = formatBjtDate(s.paidAt || s.createdAt, "-");
+    const est = estimateSettlement(s, "signup");
+    const settlementDate = (ov && cleanText(ov.settlementDate, 10)) || est.estimatedDate;
+    const grossYuan = round2(grossFen / 100);
+    const defaultFeeFen = Math.round(grossFen * feeRate);
+    const feeYuan = ov && optionalNum(ov.feeYuan) !== null
+      ? round2(ov.feeYuan)
+      : round2(defaultFeeFen / 100);
+    const incomeYuan = ov && optionalNum(ov.incomeYuan) !== null
+      ? round2(ov.incomeYuan)
+      : round2((grossFen - roundFen(feeYuan)) / 100);
+
+    allRows.push({
+      overrideKey,
+      sourceType: "signup",
+      sourceId: s._id,
+      orderNo: s.signupNo || "",
+      transactionId: s.transactionId || "",
+      date: dateField === "paid" ? paidDate : settlementDate,
+      settlementDate,
+      estimatedDate: est.estimatedDate,
+      paidDate,
+      timeMs: toMs(s.paidAt || s.createdAt),
+      summary: (ov && cleanText(ov.summary, 60)) || "茶事活动报名（小程序）",
+      incomeYuan,
+      expenseYuan: 0,
+      invoiceStatus: (ov && cleanText(ov.invoiceStatus, 40)) || "",
+      remark: (ov && cleanText(ov.remark, 60)) || "微信小程序",
+      grossYuan,
+      feeYuan,
+      teaCostYuan: ov && optionalNum(ov.teaCostYuan) !== null ? round2(ov.teaCostYuan) : null,
+      boxCostYuan: ov && optionalNum(ov.boxCostYuan) !== null ? round2(ov.boxCostYuan) : null,
+      costSource: ov && (optionalNum(ov.teaCostYuan) !== null || optionalNum(ov.boxCostYuan) !== null) ? "override" : "n/a",
+      productSummary: (ov && cleanText(ov.productSummary, 160)) || `${cleanText(s.title || "茶事活动", 40)} (${cleanText(s.name, 20)})`.trim(),
+      wxShippingUploaded: s.wxShippingUploaded === true,
+      isOverridden: Boolean(ov)
+    });
+
+    if (s.payStatus === "refunded" || s.refundStatus === "success") {
+      const refundOverrideKey = `refund_signup:${s._id}`;
+      const rov = overrideMap.get(refundOverrideKey) || null;
+      const refundDate = (rov && cleanText(rov.settlementDate, 10))
+        || formatBjtDate(s.refundedAt || s.updatedAt || s.paidAt, "-");
+      const refundYuan = rov && optionalNum(rov.expenseYuan) !== null
+        ? round2(rov.expenseYuan)
+        : round2(num(s.refundAmount || s.total || s.price));
+      if (refundYuan > 0) {
+        allRows.push({
+          overrideKey: refundOverrideKey,
+          sourceType: "refund",
+          sourceId: s._id,
+          orderNo: s.signupNo || "",
+          transactionId: s.transactionId || "",
+          date: refundDate,
+          settlementDate: refundDate,
+          estimatedDate: refundDate,
+          paidDate: refundDate,
+          timeMs: toMs(s.refundedAt || s.updatedAt || s.paidAt) + 1,
+          summary: (rov && cleanText(rov.summary, 60)) || "活动报名退款",
+          incomeYuan: 0,
+          expenseYuan: refundYuan,
+          invoiceStatus: (rov && cleanText(rov.invoiceStatus, 40)) || "",
+          remark: (rov && cleanText(rov.remark, 60)) || "微信小程序",
+          grossYuan: 0,
+          feeYuan: 0,
+          teaCostYuan: null,
+          boxCostYuan: null,
+          costSource: "n/a",
+          productSummary: (rov && cleanText(rov.productSummary, 160)) || `退款：${cleanText(s.title || "茶事活动", 40)}`,
           wxShippingUploaded: true,
           isOverridden: Boolean(rov)
         });

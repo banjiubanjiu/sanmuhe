@@ -68,6 +68,13 @@ function safeLocalImage(path, fallback) {
 function toViewEvent(item) {
   const source = item && typeof item === "object" ? item : {};
   const decorated = decorateEventStatus(source);
+  const quota = Math.max(0, Number(source.quota) || 0);
+  const signed = Math.max(0, Number(source.signed) || 0);
+  const price = Math.max(0, Number(source.price) || 0);
+  const remaining = quota > 0 ? Math.max(0, quota - signed) : 0;
+  const limitText = quota > 0
+    ? (decorated.canJoin ? `剩余 ${remaining} / ${quota} 席` : `限 ${quota} 人`)
+    : "名额有限";
   return {
     id: source.id || "",
     title: source.title || source.name || "茶事活动",
@@ -76,14 +83,16 @@ function toViewEvent(item) {
     time: source.time || "",
     place: source.place || "禾煦",
     summary: source.summary || "",
-    quota: Math.max(0, Number(source.quota) || 0),
-    signed: Math.max(0, Number(source.signed) || 0),
+    price,
+    priceText: price > 0 ? `¥${price}` : "免费",
+    quota,
+    signed,
     status: decorated.status,
     displayStatus: decorated.displayStatus,
     canJoin: decorated.canJoin,
     joinText: decorated.joinText,
     joinClass: decorated.joinClass || "wait",
-    limitText: Number(source.quota) > 0 ? `限${Number(source.quota)}人` : "名额有限",
+    limitText,
     image: safeLocalImage(source.image, "/assets/images/event-yangxin-tea.jpg"),
     detailImage: safeLocalImage(
       source.detailImage || source.image,
@@ -96,9 +105,9 @@ function normalizeEvents(items) {
   const list = Array.isArray(items) ? items : [];
   return list
     .filter((raw) => raw && typeof raw === "object")
-    .map((raw, index) => {
-      const fallbackKey = `event-00${index + 1}`;
-      const display = eventDisplay[raw.id] || eventDisplay[fallbackKey] || {};
+    .map((raw) => {
+      // 仅对历史示例 ID 做展示补全，新建活动绝不串用演示图/日期
+      const display = raw.id && eventDisplay[raw.id] ? eventDisplay[raw.id] : {};
       return toViewEvent(Object.assign({}, display, raw, {
         status: raw.status || display.status || "敬请期待"
       }));

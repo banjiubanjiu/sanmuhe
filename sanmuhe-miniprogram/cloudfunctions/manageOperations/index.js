@@ -2281,6 +2281,47 @@ async function updateSignup(event, caller) {
   if (!existing) {
     return { ok: false, message: "报名记录不存在" };
   }
+  // 取消已支付的收费活动报名：先走原路退款（退款成功会自动释放名额并写回状态）
+  if (status === "已取消" && existing.status !== "已取消" && existing.payStatus === "paid" && Number(existing.total || existing.price || 0) > 0) {
+    const refundRes = await cloud.callFunction({
+      name: "createPayment",
+      data: {
+        action: "refundEventSignup",
+        signupId: existing._id,
+        signupNo: existing.signupNo || "",
+        adminRefund: true,
+        reason: adminNote || "门店取消活动报名退款"
+      }
+    });
+    const refundResult = (refundRes && refundRes.result) || {};
+    if (!refundResult.ok) {
+      return { ok: false, message: refundResult.message || "活动报名退款失败，未取消" };
+    }
+    await db.collection("event_signups").doc(id).update({
+      data: {
+        adminNote,
+        updatedBy: callerLabel(caller),
+        updatedAt: db.serverDate()
+      }
+    });
+    await sendServiceNotice("eventStatus", existing._openid, {
+      title: existing.title,
+      date: existing.date,
+      time: existing.time,
+      place: existing.place,
+      status: "已取消"
+    });
+    await writeAdminAuditLog(caller, "updateSignup", {
+      signupId: id,
+      eventId: existing.eventId || "",
+      status: "已取消",
+      previousStatus: existing.status,
+      refundAmount: refundResult.refundAmount || existing.total || existing.price || 0,
+      adminNote
+    });
+    return { ok: true, refunded: true, message: refundResult.message || "已取消并退款" };
+  }
+
   await db.collection("event_signups").doc(id).update({
     data: {
       status,
@@ -2297,16 +2338,23 @@ async function updateSignup(event, caller) {
       const eventResult = await db.collection("events").where({ id: existing.eventId }).limit(1).get();
       const eventDoc = eventResult.data && eventResult.data[0];
       if (eventDoc) {
+        const curSigned = Math.max(0, Number(eventDoc.signed || 0));
+        const quota = Math.max(0, Number(eventDoc.quota || 0));
         const delta = shouldRelease
-          ? (Number(eventDoc.signed || 0) > 0 ? -1 : 0)
+          ? (curSigned > 0 ? -1 : 0)
           : 1;
         if (delta !== 0) {
-          await db.collection("events").doc(eventDoc._id).update({
-            data: {
-              signed: _.inc(delta),
-              updatedAt: db.serverDate()
-            }
-          });
+          const evPatch = {
+            signed: _.inc(delta),
+            updatedAt: db.serverDate()
+          };
+          // 取消释放名额后，把「已满」自动恢复为「报名中」；恢复报名达上限则标为「已满」
+          if (shouldRelease && eventDoc.status === "已满" && (quota === 0 || curSigned + delta < quota)) {
+            evPatch.status = "报名中";
+          } else if (shouldRestore && quota > 0 && curSigned + delta >= quota) {
+            evPatch.status = "已满";
+          }
+          await db.collection("events").doc(eventDoc._id).update({ data: evPatch });
         }
       }
     }
@@ -5245,6 +5293,7 @@ exports.main = async (event = {}, context = {}) => {
         ledger,
         orders,
         reservations,
+        signups,
         teaProducts,
         drinks,
         giftBoxPlans,
@@ -5256,6 +5305,7 @@ exports.main = async (event = {}, context = {}) => {
         readAllCollection("wallet_ledger"),
         readAllCollection("orders"),
         readAllCollection("reservations"),
+        readAllCollection("event_signups"),
         readAllCollection("tea_products"),
         readAllCollection("drinks"),
         readAllCollection("gift_box_plans"),
@@ -5268,6 +5318,7 @@ exports.main = async (event = {}, context = {}) => {
         ledger,
         orders,
         reservations,
+        signups,
         teaProducts,
         drinks,
         giftBoxPlans,
@@ -5284,6 +5335,7 @@ exports.main = async (event = {}, context = {}) => {
         recharges,
         orders,
         reservations,
+        signups,
         teaProducts,
         drinks,
         giftBoxPlans,
@@ -5294,6 +5346,7 @@ exports.main = async (event = {}, context = {}) => {
         readAllCollection("recharge_orders"),
         readAllCollection("orders"),
         readAllCollection("reservations"),
+        readAllCollection("event_signups"),
         readAllCollection("tea_products"),
         readAllCollection("drinks"),
         readAllCollection("gift_box_plans"),
@@ -5307,6 +5360,7 @@ exports.main = async (event = {}, context = {}) => {
         recharges,
         orders,
         reservations,
+        signups,
         teaProducts,
         drinks,
         giftBoxPlans,

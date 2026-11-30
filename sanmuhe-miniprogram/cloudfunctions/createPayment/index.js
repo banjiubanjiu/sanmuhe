@@ -1715,6 +1715,408 @@ async function createReservationBalancePayment(event, openid) {
   };
 }
 
+async function findEventSignup(signupId, signupNo, openid, allowAnyOwner = false) {
+  await ensureCollection("event_signups");
+  if (signupId) {
+    try {
+      const res = await db.collection("event_signups").doc(signupId).get();
+      const row = res && res.data;
+      if (row && (allowAnyOwner || row._openid === openid)) {
+        return row;
+      }
+    } catch (error) {
+      // fall through
+    }
+  }
+  if (signupNo) {
+    const where = allowAnyOwner ? { signupNo } : { signupNo, _openid: openid };
+    const res = await db.collection("event_signups").where(where).limit(1).get();
+    if (res.data && res.data[0]) {
+      return res.data[0];
+    }
+  }
+  return null;
+}
+
+async function releaseEventSeatOnCancel(eventId) {
+  if (!eventId) return;
+  try {
+    await ensureCollection("events");
+    const evRes = await db.collection("events").where({ id: eventId }).limit(1).get();
+    const ev = evRes.data && evRes.data[0];
+    if (!ev || !ev._id) return;
+    const curSigned = Math.max(0, Number(ev.signed || 0));
+    const quota = Math.max(0, Number(ev.quota || 0));
+    const patch = {
+      signed: curSigned > 0 ? _.inc(-1) : 0,
+      updatedAt: db.serverDate()
+    };
+    if (ev.status === "已满" && (quota === 0 || curSigned - 1 < quota)) {
+      patch.status = "报名中";
+    }
+    await db.collection("events").doc(ev._id).update({ data: patch });
+  } catch (error) {
+    // best-effort seat release
+  }
+}
+
+async function createEventSignupBalancePayment(event, openid) {
+  const signup = await findEventSignup(
+    cleanText(event.signupId || event.id, 80),
+    cleanText(event.signupNo, 40),
+    openid
+  );
+  if (!signup) return { ok: false, message: "活动报名记录不存在" };
+  if (signup.payStatus === "paid") {
+    return {
+      ok: true,
+      signupId: signup._id,
+      signupNo: signup.signupNo,
+      total: numberField(signup.total || signup.price),
+      payMode: signup.payMode || "balance",
+      payStatus: "paid",
+      alreadyPaid: true
+    };
+  }
+  if (isExpired(signup)) {
+    await db.collection("event_signups").doc(signup._id).update({
+      data: { status: "已取消", payStatus: "expired", cancelReason: "支付超时", updatedAt: db.serverDate() }
+    }).catch(() => null);
+    await releaseEventSeatOnCancel(signup.eventId);
+    return { ok: false, message: "报名支付已超时，请重新报名" };
+  }
+  const member = await findActiveMember(openid);
+  if (!member) return { ok: false, message: "请先开通会员再使用余额支付" };
+
+  await Promise.all([ensureCollection("wallet_accounts"), ensureCollection("wallet_ledger")]);
+  const wRes = await db.collection("wallet_accounts").where({ _openid: openid, status: "active" }).limit(1).get();
+  const walletRef = wRes.data && wRes.data[0];
+  if (!walletRef || !walletRef._id) return { ok: false, message: "未找到可用的会员余额账户" };
+
+  try {
+    const txRes = await db.runTransaction(async (transaction) => {
+      const sRes = await transaction.collection("event_signups").doc(signup._id).get();
+      const current = sRes.data || {};
+      if (current._openid !== openid) throw paymentError("SIGNUP_FORBIDDEN", "无权支付该报名");
+      if (current.payStatus === "paid") {
+        return {
+          alreadyPaid: true,
+          amountFen: Math.round(numberField(current.total || current.price) * 100),
+          balanceAfterFen: numberField(current.walletPayment && current.walletPayment.balanceAfterFen)
+        };
+      }
+      if (current.status !== "待支付" || !["pending", "failed"].includes(current.payStatus)) {
+        throw paymentError("SIGNUP_NOT_PAYABLE", `报名当前状态不可支付（${current.status || "未知"}）`);
+      }
+      const amountFen = Math.max(0, Math.round(numberField(current.total || current.price) * 100));
+      if (amountFen <= 0) throw paymentError("INVALID_SIGNUP_AMOUNT", "活动费用无效");
+
+      const ledgerId = `event_signup_${current.signupNo || current._id}`;
+      let existingLedger = null;
+      try {
+        const ex = await transaction.collection("wallet_ledger").doc(ledgerId).get();
+        existingLedger = ex.data;
+      } catch (e) {
+        existingLedger = null;
+      }
+      if (existingLedger && existingLedger.status === "posted") {
+        await transaction.collection("event_signups").doc(signup._id).update({
+          data: {
+            status: "已确认",
+            payStatus: "paid",
+            payMode: "balance",
+            paidAt: current.paidAt || db.serverDate(),
+            walletPayment: { amountFen, balanceAfterFen: numberField(existingLedger.balanceAfterFen) },
+            updatedAt: db.serverDate()
+          }
+        });
+        return { alreadyPaid: true, amountFen, balanceAfterFen: numberField(existingLedger.balanceAfterFen) };
+      }
+
+      const wr = await transaction.collection("wallet_accounts").doc(walletRef._id).get();
+      const wallet = wr.data || {};
+      const balanceFen = Math.max(0, Math.round(numberField(wallet.balanceFen)));
+      const debit = splitWalletDebit(wallet, amountFen);
+
+      await transaction.collection("wallet_accounts").doc(walletRef._id).update({
+        data: {
+          balanceFen: _.inc(-amountFen),
+          principalBalanceFen: _.inc(-debit.principalFen),
+          bonusBalanceFen: _.inc(-debit.bonusFen),
+          totalSpentFen: _.inc(amountFen),
+          processedOrderIds: _.push(current.signupNo || current._id),
+          updatedAt: db.serverDate()
+        }
+      });
+      await transaction.collection("wallet_ledger").doc(ledgerId).set({
+        data: {
+          _openid: openid,
+          walletId: walletRef._id,
+          memberId: member._id || "",
+          signupId: signup._id,
+          signupNo: current.signupNo || "",
+          eventId: current.eventId || "",
+          type: "event_signup_payment",
+          amountFen: -amountFen,
+          principalFen: -debit.principalFen,
+          bonusFen: -debit.bonusFen,
+          status: "posted",
+          balanceAfterFen: balanceFen - amountFen,
+          createdAt: db.serverDate(),
+          updatedAt: db.serverDate()
+        }
+      });
+      await transaction.collection("event_signups").doc(signup._id).update({
+        data: {
+          status: "已确认",
+          payStatus: "paid",
+          payMode: "balance",
+          paidAt: db.serverDate(),
+          walletPayment: { amountFen, principalFen: debit.principalFen, bonusFen: debit.bonusFen, balanceAfterFen: balanceFen - amountFen },
+          updatedAt: db.serverDate()
+        }
+      });
+      return { amountFen, balanceAfterFen: balanceFen - amountFen };
+    });
+
+    const data = transactionValue(txRes);
+    return {
+      ok: true,
+      signupId: signup._id,
+      signupNo: signup.signupNo,
+      total: numberField(signup.total || signup.price),
+      payMode: "balance",
+      payStatus: "paid",
+      alreadyPaid: Boolean(data.alreadyPaid),
+      balanceAfterFen: data.balanceAfterFen
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      code: (error && error.code) || "BALANCE_PAYMENT_FAILED",
+      message: (error && error.message) || "余额支付失败，请重试"
+    };
+  }
+}
+
+async function createEventSignupPayment(event, openid, config) {
+  const signup = await findEventSignup(
+    cleanText(event.signupId || event.id, 80),
+    cleanText(event.signupNo, 40),
+    openid
+  );
+  if (!signup) return { ok: false, message: "活动报名记录不存在" };
+  if (signup.payStatus === "paid") return { ok: false, message: "活动报名已支付" };
+  if (signup.status !== "待支付") return { ok: false, message: `报名当前状态不可支付（${signup.status || "未知"}）` };
+  if (isExpired(signup)) {
+    await db.collection("event_signups").doc(signup._id).update({
+      data: { status: "已取消", payStatus: "expired", cancelReason: "支付超时", updatedAt: db.serverDate() }
+    }).catch(() => null);
+    await releaseEventSeatOnCancel(signup.eventId);
+    return { ok: false, message: "报名支付已超时，请重新报名" };
+  }
+  const totalFee = Math.round(numberField(signup.total || signup.price) * 100);
+  if (totalFee <= 0) return { ok: false, message: "活动金额无效" };
+
+  if (signup.prepayId) {
+    try {
+      const trade = await queryWechatTransactionByOutTradeNo(config, signup.signupNo);
+      const st = String(trade.trade_state || "").toUpperCase();
+      if (st === "SUCCESS") {
+        return { ok: false, code: "ALREADY_PAID_ON_WECHAT", message: "微信侧已支付成功，请稍后刷新查看" };
+      }
+      if (st === "NOTPAY" || st === "USERPAYING") {
+        return {
+          ok: true,
+          signupId: signup._id,
+          signupNo: signup.signupNo,
+          total: numberField(signup.total || signup.price),
+          payment: buildPaymentParams(config, signup.prepayId),
+          reusedPrepay: true
+        };
+      }
+    } catch (e) {
+      return {
+        ok: true,
+        signupId: signup._id,
+        signupNo: signup.signupNo,
+        total: numberField(signup.total || signup.price),
+        payment: buildPaymentParams(config, signup.prepayId),
+        reusedPrepay: true
+      };
+    }
+  }
+
+  const expireAt = resolveExpireAt(signup);
+  let response;
+  try {
+    response = await requestWechatPay(config, {
+      appid: config.appid,
+      mchid: config.mchid,
+      description: cleanText(`禾煦茶事活动 ${signup.title || ""}`, 127) || "禾煦茶事活动报名",
+      out_trade_no: signup.signupNo,
+      time_expire: expireAt.toISOString(),
+      attach: `event_signup:${signup._id}`,
+      notify_url: config.notifyUrl,
+      amount: { total: totalFee, currency: "CNY" },
+      payer: { openid }
+    });
+  } catch (err) {
+    return { ok: false, code: "CREATE_PAYMENT_ERROR", message: (err && err.message) || "微信支付下单失败" };
+  }
+  if (!response || !response.prepay_id) {
+    return { ok: false, message: "微信支付未返回预支付单" };
+  }
+  await db.collection("event_signups").doc(signup._id).update({
+    data: {
+      prepayId: response.prepay_id,
+      payMode: "wechat",
+      prepayCreatedAt: db.serverDate(),
+      updatedAt: db.serverDate()
+    }
+  }).catch(() => null);
+
+  return {
+    ok: true,
+    signupId: signup._id,
+    signupNo: signup.signupNo,
+    total: numberField(signup.total || signup.price),
+    payment: buildPaymentParams(config, response.prepay_id)
+  };
+}
+
+async function refundEventSignup(event, openid, source) {
+  const isInternalCall = source === "wx_cloud_function" || source === "wx_http";
+  const allowAnyOwner = isInternalCall && event.adminRefund === true;
+  const row = await findEventSignup(
+    cleanText(event.signupId || event.id, 80),
+    cleanText(event.signupNo, 40),
+    openid,
+    allowAnyOwner
+  );
+  if (!row) return { ok: false, message: "活动报名记录不存在" };
+  if (row.payStatus === "refunded") {
+    return { ok: true, alreadyRefunded: true, signupId: row._id, payStatus: "refunded", message: "该报名已退款" };
+  }
+  if (row.payStatus !== "paid") {
+    return { ok: false, message: "该报名未支付，无需退款" };
+  }
+
+  const totalFee = Math.round(numberField(row.total || row.price) * 100);
+  const reason = cleanText(event.reason || "取消活动报名退款", 80);
+
+  if (normalizePayMode(row.payMode) === "balance") {
+    await Promise.all([ensureCollection("wallet_accounts"), ensureCollection("wallet_ledger")]);
+    const wRes = await db.collection("wallet_accounts").where({ _openid: row._openid, status: "active" }).limit(1).get();
+    const walletRef = wRes.data && wRes.data[0];
+    if (!walletRef || !walletRef._id) return { ok: false, message: "未找到会员余额账户" };
+
+    const wp = row.walletPayment || {};
+    const principalFen = wp.principalFen !== undefined ? Math.round(numberField(wp.principalFen)) : totalFee;
+    const bonusFen = wp.bonusFen !== undefined ? Math.round(numberField(wp.bonusFen)) : Math.max(0, totalFee - principalFen);
+
+    await db.runTransaction(async (transaction) => {
+      const sRes = await transaction.collection("event_signups").doc(row._id).get();
+      const cur = sRes.data || {};
+      if (cur.payStatus === "refunded") return;
+      const wr = await transaction.collection("wallet_accounts").doc(walletRef._id).get();
+      const wallet = wr.data || {};
+      const balanceAfterFen = Math.round(numberField(wallet.balanceFen)) + totalFee;
+
+      await transaction.collection("wallet_accounts").doc(walletRef._id).update({
+        data: {
+          balanceFen: _.inc(totalFee),
+          principalBalanceFen: _.inc(principalFen),
+          bonusBalanceFen: _.inc(bonusFen),
+          totalSpentFen: _.inc(-totalFee),
+          updatedAt: db.serverDate()
+        }
+      });
+      await transaction.collection("wallet_ledger").doc(`event_refund_${cur.signupNo || cur._id}`).set({
+        data: {
+          _openid: cur._openid,
+          walletId: walletRef._id,
+          signupId: cur._id,
+          signupNo: cur.signupNo || "",
+          type: "event_signup_refund",
+          amountFen: totalFee,
+          principalFen,
+          bonusFen,
+          status: "posted",
+          balanceAfterFen,
+          reason,
+          createdAt: db.serverDate(),
+          updatedAt: db.serverDate()
+        }
+      });
+      await transaction.collection("event_signups").doc(row._id).update({
+        data: {
+          status: "已取消",
+          payStatus: "refunded",
+          refundStatus: "success",
+          refundAmount: totalFee / 100,
+          refundReason: reason,
+          refundedAt: db.serverDate(),
+          updatedAt: db.serverDate()
+        }
+      });
+    });
+
+    await releaseEventSeatOnCancel(row.eventId);
+    return {
+      ok: true,
+      signupId: row._id,
+      payStatus: "refunded",
+      refundAmount: totalFee / 100,
+      message: "已取消报名，费用已退回会员余额"
+    };
+  }
+
+  // 微信支付原路退款
+  const config = getPayConfig();
+  const outRefundNo = createRefundOutNo(row.signupNo || row._id);
+  const refundPayload = {
+    out_refund_no: outRefundNo,
+    reason,
+    amount: { refund: totalFee, total: totalFee, currency: "CNY" }
+  };
+  if (row.transactionId) {
+    refundPayload.transaction_id = cleanText(row.transactionId, 64);
+  } else {
+    refundPayload.out_trade_no = cleanText(row.signupNo, 32);
+  }
+
+  try {
+    const response = await requestWechatPayPost(config, "/v3/refund/domestic/refunds", refundPayload, { failLabel: "活动退款失败" });
+    await db.collection("event_signups").doc(row._id).update({
+      data: {
+        status: "已取消",
+        payStatus: "refunded",
+        refundStatus: "success",
+        refundId: response.refund_id || "",
+        outRefundNo,
+        refundAmount: totalFee / 100,
+        refundReason: reason,
+        refundedAt: db.serverDate(),
+        updatedAt: db.serverDate()
+      }
+    });
+    await releaseEventSeatOnCancel(row.eventId);
+    return {
+      ok: true,
+      signupId: row._id,
+      payStatus: "refunded",
+      refundAmount: totalFee / 100,
+      message: "已取消报名，退款已原路退回微信"
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      message: (error && error.message) || "活动退款失败，请联系门店处理"
+    };
+  }
+}
+
 function resolveExpireAt(order) {
   let expireAt = order && order.lockedUntil
     ? new Date(order.lockedUntil)
@@ -2104,6 +2506,8 @@ exports.main = async (event = {}) => {
     const rechargeRequest = event.kind === "memberRecharge" || event.action === "createRechargePayment";
     const reservationRequest = event.kind === "reservation" || event.action === "createReservationPayment";
     const reservationRefundRequest = event.action === "refundReservation" || event.kind === "reservationRefund";
+    const eventSignupRequest = event.kind === "eventSignup" || event.action === "createEventSignupPayment";
+    const eventSignupRefundRequest = event.action === "refundEventSignup" || event.kind === "eventSignupRefund";
     if (rechargeRequest && !isRealPaymentEnabled()) {
       return { ok: false, code: "REAL_RECHARGE_DISABLED", message: "会员真实充值尚未开放" };
     }
@@ -2120,6 +2524,16 @@ exports.main = async (event = {}) => {
       }
       const config = getPayConfig();
       return await createReservationPayment(event, OPENID, config);
+    }
+    if (eventSignupRefundRequest) {
+      return await refundEventSignup(event, OPENID, SOURCE);
+    }
+    if (eventSignupRequest) {
+      if (isBalancePayMode(event)) {
+        return await createEventSignupBalancePayment(event, OPENID);
+      }
+      const config = getPayConfig();
+      return await createEventSignupPayment(event, OPENID, config);
     }
     const config = getPayConfig();
     const order = await findOrder(orderId, orderNo, OPENID);

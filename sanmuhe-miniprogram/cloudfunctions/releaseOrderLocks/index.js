@@ -174,6 +174,65 @@ async function releaseExpiredReservations() {
   };
 }
 
+async function releaseExpiredEventSignups() {
+  await Promise.all([ensureCollection("event_signups"), ensureCollection("events")]);
+
+  const result = await db.collection("event_signups").where({
+    status: "待支付",
+    payStatus: "pending",
+    lockedUntil: _.lte(new Date())
+  }).limit(100).get();
+
+  const expiredSignups = result.data || [];
+  let released = 0;
+
+  for (const signup of expiredSignups) {
+    const claim = await db.collection("event_signups").where({
+      _id: signup._id,
+      status: "待支付",
+      payStatus: "pending"
+    }).update({
+      data: {
+        status: "已取消",
+        payStatus: "expired",
+        cancelReason: "支付超时，名额已释放",
+        updatedAt: db.serverDate()
+      }
+    });
+
+    if (dbUpdatedCount(claim) === 0) {
+      continue;
+    }
+
+    if (signup.eventId) {
+      try {
+        const evRes = await db.collection("events").where({ id: signup.eventId }).limit(1).get();
+        const ev = evRes.data && evRes.data[0];
+        if (ev && ev._id) {
+          const curSigned = Math.max(0, Number(ev.signed || 0));
+          const quota = Math.max(0, Number(ev.quota || 0));
+          const patch = {
+            signed: curSigned > 0 ? _.inc(-1) : 0,
+            updatedAt: db.serverDate()
+          };
+          if (ev.status === "已满" && (quota === 0 || curSigned - 1 < quota)) {
+            patch.status = "报名中";
+          }
+          await db.collection("events").doc(ev._id).update({ data: patch });
+        }
+      } catch (error) {
+        // continue releasing other signups
+      }
+    }
+    released += 1;
+  }
+
+  return {
+    scanned: expiredSignups.length,
+    released
+  };
+}
+
 function cleanText(value, maxLength) {
   return String(value || "").trim().slice(0, maxLength);
 }
@@ -430,6 +489,7 @@ exports.main = async (event = {}) => {
   }
 
   const reservationRelease = await releaseExpiredReservations();
+  const eventSignupRelease = await releaseExpiredEventSignups();
   const reservationAutoComplete = await autoCompletePastReservations();
   const autoConfirm = await autoConfirmShippedOrders();
 
@@ -439,6 +499,8 @@ exports.main = async (event = {}) => {
     released,
     reservationsScanned: reservationRelease.scanned,
     reservationsReleased: reservationRelease.released,
+    eventSignupsScanned: eventSignupRelease.scanned,
+    eventSignupsReleased: eventSignupRelease.released,
     reservationsAutoCompleted: reservationAutoComplete.completed,
     reservationsAutoCompleteScanned: reservationAutoComplete.scanned,
     reservationAutoCompleteGraceMinutes: reservationAutoComplete.graceMinutes,

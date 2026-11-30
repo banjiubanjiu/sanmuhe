@@ -1,4 +1,4 @@
-const { listMyRecords, payReservation, cancelReservation } = require("../../utils/cloudApi");
+const { listMyRecords, payReservation, cancelReservation, payEventSignup, cancelEventSignup } = require("../../utils/cloudApi");
 const { resolveCloudImage } = require("../../config/assets");
 const { displayReservationPlace } = require("../../data/store");
 
@@ -128,14 +128,23 @@ function normalizeReservations(records, advanceHours) {
 }
 
 function normalizeSignups(records) {
-  return (records || []).map((item) => Object.assign({}, item, {
-    id: item.id || item._id,
-    title: item.title || "活动报名",
-    meta: item.date && item.time ? `${item.date} ${item.time}` : (item.date || ""),
-    subMeta: item.place || "禾煦",
-    image: resolveCloudImage(item.image, "/assets/images/event-yangxin-tea.jpg"),
-    status: item.status || "待确认"
-  }));
+  return (records || []).map((item) => {
+    const rawStatus = item.status || "待确认";
+    const price = Math.max(0, Number(item.total || item.price) || 0);
+    const payable = rawStatus === "待支付" && item.payStatus === "pending" && price > 0;
+    const cancelable = ["待支付", "待确认", "已确认"].includes(rawStatus);
+    const priceText = price > 0 ? `¥${price}` : "免费";
+    return Object.assign({}, item, {
+      id: item.id || item._id,
+      title: item.title || "活动报名",
+      meta: item.date && item.time ? `${item.date} ${item.time}` : (item.date || ""),
+      subMeta: `${item.place || "禾煦"} · ${priceText}`,
+      image: resolveCloudImage(item.image, "/assets/images/event-yangxin-tea.jpg"),
+      status: rawStatus,
+      payable,
+      cancelable
+    });
+  });
 }
 
 Page({
@@ -261,6 +270,79 @@ Page({
           wx.showModal({
             title: "已取消",
             content: result.message || (isPaid ? "预约已取消，退款处理中" : "预约已取消"),
+            showCancel: false
+          });
+          this.loadRecords(true);
+        }).catch((error) => {
+          wx.hideLoading();
+          wx.showModal({
+            title: "取消失败",
+            content: (error && error.message) || "请稍后重试",
+            showCancel: false
+          });
+        });
+      }
+    });
+  },
+
+  paySignup(event) {
+    const id = event.currentTarget.dataset.id;
+    const signup = this.data.signups.find((item) => item.id === id);
+    if (!signup || !signup.payable) {
+      wx.showToast({ title: "该报名不可支付", icon: "none" });
+      return;
+    }
+    payEventSignup(signup, "wechat").then(() => {
+      wx.showToast({ title: "支付成功", icon: "success" });
+      this.needsRefresh = true;
+      this.loadRecords(true);
+    }).catch((error) => {
+      const isUserCancel = error && error.raw && (error.raw.errCode === -2 || /cancel|取消/i.test(error.raw.errMsg || error.message || ""));
+      wx.showModal({
+        title: isUserCancel ? "支付未完成" : "支付失败",
+        content: isUserCancel
+          ? "您取消了支付，请在 15 分钟内完成支付，逾期将自动释放名额。"
+          : ((error && error.message) || "支付失败，请稍后重试"),
+        showCancel: false
+      });
+      this.loadRecords(true);
+    });
+  },
+
+  cancelSignup(event) {
+    const id = event.currentTarget.dataset.id;
+    const signup = this.data.signups.find((item) => item.id === id);
+    if (!signup || !signup.cancelable) {
+      return;
+    }
+    const isPaid = signup.payStatus === "paid" && Number(signup.total || signup.price || 0) > 0;
+    wx.showModal({
+      title: "取消活动报名",
+      content: isPaid
+        ? "确认取消本次活动报名？已支付费用将原路退回，名额随即释放。"
+        : "确认取消本次活动报名？取消后名额将释放。",
+      confirmText: "确认取消",
+      confirmColor: "#8b4a3a",
+      success: (res) => {
+        if (!res.confirm) return;
+        wx.showLoading({ title: "取消中", mask: true });
+        cancelEventSignup({
+          signupId: signup.id || signup._id,
+          signupNo: signup.signupNo || ""
+        }).then((result) => {
+          wx.hideLoading();
+          if (!result || result.ok === false) {
+            wx.showModal({
+              title: "无法取消",
+              content: (result && result.message) || "取消失败，请稍后重试或联系门店",
+              showCancel: false
+            });
+            this.loadRecords(true);
+            return;
+          }
+          wx.showModal({
+            title: "已取消",
+            content: result.message || (isPaid ? "已取消报名，退款已原路退回" : "已取消报名"),
             showCancel: false
           });
           this.loadRecords(true);

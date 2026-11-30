@@ -47,7 +47,7 @@
         </view>
         <view class="event-line">
           <image src="/assets/icons/users-line.png" mode="aspectFit"></image>
-          <text>{{item.limitText}}</text>
+          <text>{{item.limitText}} · {{item.priceText}}</text>
         </view>
       </view>
       <view class="event-action-col">

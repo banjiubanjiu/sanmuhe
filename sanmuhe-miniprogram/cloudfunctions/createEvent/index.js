@@ -52,6 +52,9 @@ exports.main = async (event = {}) => {
   const place = cleanText(event.place, 80) || "禾煦书茶空间";
   const quota = Math.max(1, Math.min(999, Number(event.quota) || 1));
   const price = Math.max(0, Number(event.price) || 0);
+  const allowedStatuses = ["敬请期待", "报名中", "已满", "已结束", "已取消"];
+  const rawStatus = cleanText(event.status, 20);
+  const status = allowedStatuses.includes(rawStatus) ? rawStatus : "报名中";
   const summary = cleanText(event.summary, 300);
   const image = cleanText(event.image, 160) || "/assets/images/event-seasonal-tea.jpg";
   const source = cleanText(event.source, 40);
@@ -77,7 +80,7 @@ exports.main = async (event = {}) => {
       image,
       summary,
       source,
-      status: "新发布",
+      status,
       deleted: false,
       visible: true,
       createdAt: db.serverDate(),

@@ -483,6 +483,93 @@ async function findReservation(outTradeNo) {
   return result.data && result.data[0] ? result.data[0] : null;
 }
 
+async function findEventSignup(outTradeNo) {
+  await ensureCollection("event_signups");
+  const result = await db.collection("event_signups").where({ signupNo: outTradeNo }).limit(1).get();
+  return result.data && result.data[0] ? result.data[0] : null;
+}
+
+async function handleEventSignupSuccess(transaction, signup) {
+  const paidAmount = transaction.amount && Number(transaction.amount.total);
+  const expectedAmount = cents(signup.total || signup.price);
+  if (paidAmount !== expectedAmount) {
+    await db.collection("event_signups").doc(signup._id).update({
+      data: {
+        payStatus: "amount_mismatch",
+        status: "异常待处理",
+        paymentError: `微信支付金额 ${paidAmount} 与活动费用 ${expectedAmount} 不一致`,
+        transactionId: transaction.transaction_id || "",
+        updatedAt: db.serverDate()
+      }
+    });
+    throw new Error("支付金额与活动费用不一致");
+  }
+
+  if (signup.payStatus === "paid") {
+    return;
+  }
+
+  const claim = await db.collection("event_signups").where({
+    _id: signup._id,
+    payStatus: "pending"
+  }).update({
+    data: {
+      payStatus: "confirming",
+      updatedAt: db.serverDate()
+    }
+  });
+
+  if (dbUpdatedCount(claim) <= 0) {
+    const latest = await db.collection("event_signups").doc(signup._id).get();
+    const state = latest.data || {};
+    if (state.payStatus === "paid" || state.payStatus === "confirming") {
+      return;
+    }
+    throw new Error("活动支付确认抢占失败，等待微信重试通知");
+  }
+
+  const paidPatch = {
+    status: "已确认",
+    payStatus: "paid",
+    payMode: "wechat",
+    transactionId: transaction.transaction_id || "",
+    tradeType: transaction.trade_type || "JSAPI",
+    paidAt: transaction.success_time ? new Date(transaction.success_time) : db.serverDate(),
+    paymentRaw: transaction,
+    updatedAt: db.serverDate()
+  };
+
+  // 活动报名属虚拟/到店服务（logistics_type=3），支付成功即上传微信发货信息，防资金冻结
+  try {
+    const wxShipping = await uploadVirtualShipping(
+      cloud,
+      Object.assign({}, signup, {
+        transactionId: transaction.transaction_id || "",
+        _openid: signup._openid
+      }),
+      `禾煦茶事活动 ${signup.title || ""}`.trim() || "禾煦茶事活动"
+    );
+    Object.assign(paidPatch, shippingResultFields(wxShipping), {
+      wxShippingUploadedAt: wxShipping.ok ? db.serverDate() : null,
+      wxShippingLastAttemptAt: db.serverDate()
+    });
+  } catch (error) {
+    paidPatch.wxShippingUploaded = false;
+    paidPatch.wxShippingError = String((error && error.message) || error).slice(0, 300);
+    paidPatch.wxShippingLastAttemptAt = db.serverDate();
+  }
+
+  await db.collection("event_signups").doc(signup._id).update({ data: paidPatch });
+
+  await sendServiceNotice("eventStatus", signup._openid, {
+    title: signup.title,
+    date: signup.date,
+    time: signup.time,
+    place: signup.place,
+    status: "已确认"
+  });
+}
+
 async function notifyReservationAdmins(reservation = {}) {
   const notice = {
     type: "reservation_paid",
@@ -865,6 +952,11 @@ async function handleTransactionSuccess(transaction) {
   const reservation = await findReservation(transaction.out_trade_no);
   if (reservation) {
     await handleReservationSuccess(transaction, reservation);
+    return;
+  }
+  const eventSignup = await findEventSignup(transaction.out_trade_no);
+  if (eventSignup) {
+    await handleEventSignupSuccess(transaction, eventSignup);
     return;
   }
   const order = await findOrder(transaction.out_trade_no);

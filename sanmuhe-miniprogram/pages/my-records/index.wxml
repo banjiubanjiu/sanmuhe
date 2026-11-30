@@ -80,6 +80,25 @@
             bindtap="payReservation"
           >去支付</button>
         </view>
+        <view
+          wx:elif="{{activeTab === 'signup' && (item.payable || item.cancelable)}}"
+          class="record-actions"
+        >
+          <button
+            wx:if="{{item.cancelable}}"
+            class="record-cancel-btn"
+            size="mini"
+            data-id="{{item.id}}"
+            bindtap="cancelSignup"
+          >取消报名</button>
+          <button
+            wx:if="{{item.payable}}"
+            class="record-pay-btn"
+            size="mini"
+            data-id="{{item.id}}"
+            bindtap="paySignup"
+          >去支付</button>
+        </view>
       </view>
     </view>
   </view>

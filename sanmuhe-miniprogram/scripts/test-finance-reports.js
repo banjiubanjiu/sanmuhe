@@ -120,6 +120,34 @@ const {
   assert.strictEqual(cashbook.rows[2].teaCostYuan, 222);
   assert.strictEqual(cashbook.summary.totalIncomeYuan, 1491.9);
   assert.strictEqual(cashbook.summary.totalFeeYuan, 8.1);
+
+  // 4. 验证茶事活动报名（余额支付进会员信息表，微信支付/退款进出纳日记账）
+  const signups = [
+    {
+      _id: "sg1", _openid: "o2", signupNo: "EVT1", title: "养心茶会", name: "小燕",
+      status: "已确认", payStatus: "paid", payMode: "balance", price: 68, total: 68,
+      paidAt: "2026-10-15T10:00:00+08:00"
+    },
+    {
+      _id: "sg2", _openid: "o1", signupNo: "EVT2", title: "时令茶会", name: "小零",
+      status: "已确认", payStatus: "paid", payMode: "wechat", price: 128, total: 128,
+      paidAt: "2026-10-16T10:00:00+08:00", transactionId: "tx_ev2"
+    }
+  ];
+  const memberWithEvent = buildMemberFinanceReport({
+    members, wallets, recharges, ledger, orders, reservations: [], signups,
+    teaProducts, drinks: [], giftBoxPlans: [], overrides,
+    startMonth: "2026-10", endMonth: "2026-10"
+  });
+  const m2Oct = memberWithEvent.members[1].months["2026-10"].consumptions;
+  assert.strictEqual(m2Oct.some((c) => c.sourceType === "signup" && c.amount === 68), true);
+
+  const cashbookWithEvent = buildWechatCashbookReport({
+    members, recharges, orders, reservations: [], signups,
+    teaProducts, drinks: [], giftBoxPlans: [], overrides,
+    month: "2026-10", dateField: "settlement", openingBalanceYuan: 0, wechatFeeRatePercent: 0.54
+  });
+  assert.strictEqual(cashbookWithEvent.rows.some((r) => r.sourceType === "signup" && r.grossYuan === 128), true);
 }
 
 console.log("finance reports regression: ok");

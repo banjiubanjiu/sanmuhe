@@ -494,6 +494,56 @@ function joinEvent(payload) {
   return callCloud("joinEvent", payload);
 }
 
+function payEventSignup(signup, payMode) {
+  const payload = {
+    action: "createEventSignupPayment",
+    kind: "eventSignup",
+    signupId: signup && (signup._id || signup.signupId || signup.id),
+    signupNo: signup && signup.signupNo,
+    payMode: payMode === "balance" ? "balance" : "wechat"
+  };
+
+  return createPayment(payload).then((result) => {
+    if (!result || result.ok === false) {
+      const err = new Error(result && result.message ? result.message : "发起活动支付失败");
+      err.code = result && result.code;
+      err.signup = result;
+      throw err;
+    }
+    if (payload.payMode === "balance" && result.payStatus === "paid") {
+      return { signup: result, paid: "balance" };
+    }
+    if (!result.payment || !result.payment.timeStamp || !result.payment.paySign) {
+      throw new Error("支付参数不完整，请稍后重试");
+    }
+    const packageValue = result.payment.package || result.payment.prepayPackage || "";
+    if (!packageValue || !String(packageValue).startsWith("prepay_id=")) {
+      throw new Error("支付参数缺少 prepay_id，请稍后重试");
+    }
+    const payment = {
+      timeStamp: String(result.payment.timeStamp),
+      nonceStr: String(result.payment.nonceStr || ""),
+      package: String(packageValue),
+      signType: result.payment.signType || "RSA",
+      paySign: String(result.payment.paySign || "")
+    };
+    return requestPayment(payment).then((paymentResult) => ({
+      paymentResult,
+      signup: result
+    })).catch((error) => {
+      const msg = (error && (error.errMsg || error.message)) || "支付未完成";
+      const err = new Error(msg);
+      err.raw = error;
+      err.signup = result;
+      throw err;
+    });
+  });
+}
+
+function cancelEventSignup(payload) {
+  return callCloud("listMyRecords", Object.assign({ action: "cancelEventSignup" }, payload || {}));
+}
+
 function listMyRecords() {
   return callCloud("listMyRecords").then((result) => requireOk(result, "读取个人记录失败"));
 }
@@ -624,6 +674,7 @@ module.exports = {
   createEvent,
   createOrder,
   createPayment,
+  cancelEventSignup,
   cancelReservation,
   createReservation,
   createReservationPayment,
@@ -637,6 +688,7 @@ module.exports = {
   listMyOrders,
   listMyRecords,
   listReservedSlots,
+  payEventSignup,
   payOrder,
   payReservation,
   prefetchCatalog,

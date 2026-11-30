@@ -163,3 +163,230 @@
   font-size: 40rpx;
   font-weight: 600;
 }
+
+
+.event-info-card {
+  margin: 20rpx 24rpx 20rpx;
+  padding: 28rpx 28rpx 24rpx;
+  border-radius: 20rpx;
+  background: #fffcf6;
+  border: 1rpx solid rgba(56, 42, 28, 0.08);
+  box-shadow: 0 8rpx 24rpx rgba(56, 42, 28, 0.05);
+}
+
+.event-info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14rpx;
+}
+
+.event-info-tag {
+  padding: 6rpx 18rpx;
+  border-radius: 999rpx;
+  background: rgba(31, 91, 60, 0.09);
+  color: #1f5b3c;
+  font-size: 22rpx;
+  font-weight: 500;
+}
+
+.event-info-price {
+  color: #8a5624;
+  font-size: 32rpx;
+  font-weight: 700;
+}
+
+.event-info-title {
+  color: #233b31;
+  font-family: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", "SimSun", serif;
+  font-size: 38rpx;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.event-info-summary {
+  margin-top: 10rpx;
+  color: #6b6154;
+  font-size: 25rpx;
+  line-height: 1.55;
+}
+
+.event-info-meta {
+  margin-top: 18rpx;
+  padding-top: 16rpx;
+  border-top: 1rpx solid rgba(56, 42, 28, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 10rpx;
+}
+
+.event-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 12rpx;
+  color: #463f36;
+  font-size: 24rpx;
+}
+
+.event-meta-row image {
+  width: 28rpx;
+  height: 28rpx;
+  flex-shrink: 0;
+}
+
+.wait-pill.signed {
+  border-color: rgba(31, 91, 60, 0.3);
+  background: rgba(31, 91, 60, 0.1);
+}
+
+.wait-pill.signed text {
+  color: #1f5b3c;
+}
+
+.join-sheet-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(24, 20, 16, 0.46);
+  display: flex;
+  align-items: flex-end;
+}
+
+.join-sheet {
+  width: 100%;
+  padding: 32rpx 28rpx calc(32rpx + env(safe-area-inset-bottom));
+  border-radius: 28rpx 28rpx 0 0;
+  background: #fffcf6;
+  box-sizing: border-box;
+}
+
+.join-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.join-sheet-title {
+  color: #233b31;
+  font-size: 32rpx;
+  font-weight: 600;
+}
+
+.join-sheet-close {
+  width: 56rpx;
+  height: 56rpx;
+  line-height: 56rpx;
+  text-align: center;
+  font-size: 40rpx;
+  color: #7c7264;
+}
+
+.join-sheet-sub {
+  margin-top: 6rpx;
+  margin-bottom: 24rpx;
+  color: #7c7264;
+  font-size: 24rpx;
+}
+
+.join-field {
+  margin-bottom: 20rpx;
+}
+
+.join-label {
+  display: block;
+  margin-bottom: 10rpx;
+  color: #4a4339;
+  font-size: 24rpx;
+  font-weight: 500;
+}
+
+.join-input {
+  width: 100%;
+  height: 78rpx;
+  padding: 0 20rpx;
+  border-radius: 12rpx;
+  border: 1rpx solid rgba(56, 42, 28, 0.16);
+  background: #ffffff;
+  font-size: 26rpx;
+  color: #231f1a;
+  box-sizing: border-box;
+}
+
+.join-phone-row {
+  display: flex;
+  align-items: center;
+  gap: 12rpx;
+}
+
+.join-phone-input {
+  flex: 1;
+}
+
+.join-wx-phone-btn {
+  flex-shrink: 0;
+  height: 78rpx;
+  line-height: 78rpx;
+  padding: 0 22rpx;
+  margin: 0;
+  border-radius: 12rpx;
+  background: rgba(31, 91, 60, 0.1);
+  color: #1f5b3c;
+  font-size: 24rpx;
+  font-weight: 500;
+}
+
+.join-wx-phone-btn::after {
+  border: none;
+}
+
+.join-pay-modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14rpx;
+}
+
+.join-pay-option {
+  padding: 18rpx 16rpx;
+  border-radius: 14rpx;
+  border: 1rpx solid rgba(56, 42, 28, 0.16);
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 6rpx;
+}
+
+.join-pay-option.active {
+  border-color: #1f5b3c;
+  background: rgba(31, 91, 60, 0.07);
+}
+
+.join-pay-option.disabled {
+  opacity: 0.5;
+}
+
+.join-pay-name {
+  font-size: 26rpx;
+  font-weight: 600;
+  color: #233b31;
+}
+
+.join-pay-desc {
+  font-size: 22rpx;
+  color: #776d5f;
+}
+
+.join-submit-btn {
+  margin-top: 24rpx;
+  height: 86rpx;
+  line-height: 86rpx;
+  border-radius: 999rpx;
+  background: #1f5b3c;
+  color: #fffaf0;
+  font-size: 28rpx;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+
+.join-submit-btn::after {
+  border: none;
+}

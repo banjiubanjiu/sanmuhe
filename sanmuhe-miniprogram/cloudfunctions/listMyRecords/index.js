@@ -839,6 +839,82 @@ async function getWallet(openid) {
   }
 }
 
+async function cancelOwnEventSignup(event, openid) {
+  const signupId = String(event.signupId || event.id || "").trim();
+  if (!signupId) {
+    return { ok: false, message: "缺少报名记录 ID" };
+  }
+  await Promise.all([ensureCollection("event_signups"), ensureCollection("events")]);
+  let row = null;
+  try {
+    const res = await db.collection("event_signups").doc(signupId).get();
+    row = res && res.data;
+  } catch (error) {
+    row = null;
+  }
+  if (!row || row._openid !== openid) {
+    return { ok: false, message: "报名记录不存在" };
+  }
+  if (row.status === "已取消") {
+    return { ok: true, message: "报名已取消" };
+  }
+  if (["已到场", "已完成"].includes(row.status)) {
+    return { ok: false, message: `当前状态（${row.status}）不可取消` };
+  }
+
+  // 已支付的收费活动：委托 createPayment 原路退款 + 释放名额
+  if (row.payStatus === "paid" && Number(row.total || row.price || 0) > 0) {
+    const refundRes = await cloud.callFunction({
+      name: "createPayment",
+      data: {
+        action: "refundEventSignup",
+        signupId: row._id,
+        signupNo: row.signupNo || "",
+        adminRefund: true,
+        reason: "用户取消活动报名"
+      }
+    });
+    return (refundRes && refundRes.result) || { ok: false, message: "退款请求失败，请稍后重试" };
+  }
+
+  // 免费活动或未支付报名：直接取消并释放名额
+  const claim = await db.collection("event_signups").where({
+    _id: row._id,
+    _openid: openid,
+    status: _.neq("已取消")
+  }).update({
+    data: {
+      status: "已取消",
+      payStatus: row.payStatus === "pending" ? "cancelled" : (row.payStatus || "free"),
+      cancelReason: "用户自主取消",
+      updatedAt: db.serverDate()
+    }
+  });
+
+  if (claim && claim.stats && claim.stats.updated > 0 && row.eventId) {
+    try {
+      const evRes = await db.collection("events").where({ id: row.eventId }).limit(1).get();
+      const ev = evRes.data && evRes.data[0];
+      if (ev && ev._id) {
+        const curSigned = Math.max(0, Number(ev.signed || 0));
+        const quota = Math.max(0, Number(ev.quota || 0));
+        const patch = {
+          signed: curSigned > 0 ? _.inc(-1) : 0,
+          updatedAt: db.serverDate()
+        };
+        if (ev.status === "已满" && (quota === 0 || curSigned - 1 < quota)) {
+          patch.status = "报名中";
+        }
+        await db.collection("events").doc(ev._id).update({ data: patch });
+      }
+    } catch (error) {
+      // best-effort release
+    }
+  }
+
+  return { ok: true, message: "报名已取消，名额已释放" };
+}
+
 exports.main = async (event = {}) => {
   if (event.action === "health") {
     return { ok: true, name: "listMyRecords" };
@@ -866,6 +942,9 @@ exports.main = async (event = {}) => {
     }
     if (event.action === "queryLogistics") {
       return await queryLogistics(event, OPENID);
+    }
+    if (event.action === "cancelEventSignup") {
+      return await cancelOwnEventSignup(event, OPENID);
     }
 
     const [orders, orderSummary, reservations, signups, coupons, member, wallet, bookingPolicy] = await Promise.all([
