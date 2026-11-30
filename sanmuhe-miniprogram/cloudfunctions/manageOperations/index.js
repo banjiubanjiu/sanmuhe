@@ -1,4 +1,5 @@
 const cloud = require("wx-server-sdk");
+const { hydrateEnv } = require("./secrets");
 const { buildAnalytics, normalizeRangeDays } = require("./analytics");
 const {
   uploadExpressShipping,
@@ -11,7 +12,8 @@ const {
   setMsgJumpPath,
   queryIsTradeManaged,
   queryConfirmationCompleted,
-  wxGetUnlimited
+  wxGetUnlimited,
+  wxGetShareQr
 } = require("./wechatShipping");
 
 cloud.init({
@@ -169,6 +171,10 @@ function number(value) {
   return Math.max(0, Number(value) || 0);
 }
 
+function money(value) {
+  return (Math.max(0, Number(value) || 0) / 100).toFixed(2);
+}
+
 /** 门店后台履约需要完整手机号（自提核销等），不再脱敏 */
 function maskPhone(value) {
   return cleanText(value, 40);
@@ -284,11 +290,16 @@ const allowedActions = new Set([
   "updateSignup",
   "checkInSignup",
   "listCustomers",
+  "listRecharges",
   "exportCustomerData",
   "deleteCustomerData",
   "listAuditLogs",
   "listInventoryLogs",
   "adjustInventory",
+  "adjustMemberBalance",
+  "listGiftBoxPlans",
+  "saveGiftBoxPlan",
+  "removeGiftBoxPlan",
   "listAfterSales",
   "updateAfterSale",
   "getAnalytics",
@@ -305,6 +316,8 @@ const allowedActions = new Set([
   "generateTableQr",
   "listTableQrs",
   "downloadTableQrFile",
+  "getShareQr",
+  "downloadShareQrFile",
   "getSystemStatus",
   "listNotificationLogs",
   "sendTestNotice"
@@ -421,7 +434,9 @@ async function getCaller(context = {}) {
     )
   };
 
-  const auth = getAuthObject();
+  // 身份已由请求上下文提供（后台登录/小程序 openid）时，不再加载 24MB 的
+  // @cloudbase/js-sdk（冷启动提速）；仅当完全无身份时才走 SDK 兜底。
+  const auth = caller.uid || caller.openid || caller.username ? null : getAuthObject();
   if (!auth) {
     return caller;
   }
@@ -531,6 +546,29 @@ async function ensureCollection(name) {
   }
 }
 
+/**
+ * 只读接口的进程内短缓存：切页/轮询免重复全量查询。
+ * 秒级 TTL 不影响数据新鲜度（后台操作仍是实时读取）。
+ */
+const __adminCache = new Map();
+
+function adminCache(key, ttlMs, loader) {
+  const hit = __adminCache.get(key);
+  const now = Date.now();
+  if (hit && now - hit.at < ttlMs) {
+    return hit.value;
+  }
+  const valuePromise = Promise.resolve().then(loader);
+  __adminCache.set(key, { at: now, value: valuePromise });
+  valuePromise.catch(() => {
+    // 失败不缓存，允许下次重试
+    if (__adminCache.get(key) && __adminCache.get(key).value === valuePromise) {
+      __adminCache.delete(key);
+    }
+  });
+  return valuePromise;
+}
+
 async function readCollection(collection, options = {}) {
   await ensureCollection(collection);
   let query = db.collection(collection);
@@ -539,6 +577,9 @@ async function readCollection(collection, options = {}) {
   }
   if (options.orderBy) {
     query = query.orderBy(options.orderBy, options.order || "desc");
+  }
+  if (options.field) {
+    query = query.field(options.field);
   }
   const result = await query.limit(options.limit || 100).get();
   return result.data || [];
@@ -2280,32 +2321,34 @@ async function checkInSignup(event, caller) {
 }
 
 async function getSummary() {
-  await Promise.all([
-    ensureCollection("orders"),
-    ensureCollection("reservations"),
-    ensureCollection("event_signups")
-  ]);
+  return adminCache("summary", 2000, async () => {
+    await Promise.all([
+      ensureCollection("orders"),
+      ensureCollection("reservations"),
+      ensureCollection("event_signups")
+    ]);
 
-  const [pendingPay, pendingConfirm, toShip, toPickup, reservations, signups] = await Promise.all([
-    db.collection("orders").where({ status: "待支付" }).count(),
-    db.collection("orders").where({ status: "待确认" }).count(),
-    db.collection("orders").where({ status: "待发货" }).count(),
-    db.collection("orders").where({ status: "待自提" }).count(),
-    db.collection("reservations").where({ status: "待支付" }).count(),
-    db.collection("event_signups").where({ status: "待确认" }).count()
-  ]);
+    const [pendingPay, pendingConfirm, toShip, toPickup, reservations, signups] = await Promise.all([
+      db.collection("orders").where({ status: "待支付" }).count(),
+      db.collection("orders").where({ status: "待确认" }).count(),
+      db.collection("orders").where({ status: "待发货" }).count(),
+      db.collection("orders").where({ status: "待自提" }).count(),
+      db.collection("reservations").where({ status: "待支付" }).count(),
+      db.collection("event_signups").where({ status: "待确认" }).count()
+    ]);
 
-  return {
-    ok: true,
-    summary: {
-      pendingPay: pendingPay.total,
-      pendingConfirm: pendingConfirm.total,
-      toShip: toShip.total,
-      toPickup: toPickup.total,
-      pendingReservations: reservations.total,
-      pendingSignups: signups.total
-    }
-  };
+    return {
+      ok: true,
+      summary: {
+        pendingPay: pendingPay.total,
+        pendingConfirm: pendingConfirm.total,
+        toShip: toShip.total,
+        toPickup: toPickup.total,
+        pendingReservations: reservations.total,
+        pendingSignups: signups.total
+      }
+    };
+  });
 }
 
 function summarizeOrders(orders) {
@@ -2472,41 +2515,59 @@ function buildRoomBoard(rooms, reservations) {
 }
 
 async function getDashboard() {
-  const [orders, reservations, signups, events, rooms] = await Promise.all([
-    readCollection("orders", { orderBy: "createdAt", limit: DASHBOARD_READ_LIMIT }),
-    readCollection("reservations", { orderBy: "createdAt", limit: DASHBOARD_READ_LIMIT }),
-    readCollection("event_signups", { orderBy: "createdAt", limit: DASHBOARD_READ_LIMIT }),
-    readCollection("events", { orderBy: "sort", order: "asc", limit: 50 }),
-    readCollection("rooms", { orderBy: "sort", order: "asc", limit: 50 })
-  ]);
-  const orderSummary = summarizeOrders(orders);
-  const today = todayKey();
-  const customers = summarizeCustomers(orders, reservations, signups);
+  return adminCache("dashboard", 4000, async () => {
+    // 字段裁剪：首页只需要汇总/近况字段，避免整条订单（含 items 大字段）全量回传
+    const ORDER_PROJECTION = {
+      _openid: true, orderNo: true, status: true, payStatus: true, total: true,
+      createdAt: true, updatedAt: true, paidAt: true, payAt: true, paymentAt: true,
+      completedAt: true, shippedAt: true, afterSaleUpdatedAt: true, afterSaleStatus: true,
+      consignee: true, name: true, phone: true, mobile: true, contactName: true
+    };
+    const RESERVATION_PROJECTION = {
+      _openid: true, name: true, customerName: true, phone: true, mobile: true,
+      day: true, date: true, time: true, roomId: true, room: true, roomName: true,
+      status: true, people: true, count: true, createdAt: true, updatedAt: true, paidAt: true
+    };
+    const SIGNUP_PROJECTION = {
+      _openid: true, eventTitle: true, title: true, name: true, customerName: true,
+      phone: true, mobile: true, status: true, people: true, count: true, createdAt: true
+    };
+    const [orders, reservations, signups, events, rooms] = await Promise.all([
+      readCollection("orders", { orderBy: "createdAt", limit: DASHBOARD_READ_LIMIT, field: ORDER_PROJECTION }),
+      readCollection("reservations", { orderBy: "createdAt", limit: DASHBOARD_READ_LIMIT, field: RESERVATION_PROJECTION }),
+      readCollection("event_signups", { orderBy: "createdAt", limit: DASHBOARD_READ_LIMIT, field: SIGNUP_PROJECTION }),
+      readCollection("events", { orderBy: "sort", order: "asc", limit: 50 }),
+      readCollection("rooms", { orderBy: "sort", order: "asc", limit: 50 })
+    ]);
+    const orderSummary = summarizeOrders(orders);
+    const today = todayKey();
+    const customers = summarizeCustomers(orders, reservations, signups);
 
-  return {
-    ok: true,
-    dashboard: {
-      summary: Object.assign({}, orderSummary, {
-        todayReservations: reservations.filter((item) => item.day === today && item.status !== "已取消").length,
-        todaySignups: signups.filter((item) => dateKey(item.createdAt) === today && item.status !== "已取消").length,
-        newCustomers: customers.filter((item) => dateKey(item.lastSeenAt) === today).length,
-        pendingReservations: reservations.filter((item) => item.status === "待支付" || item.status === "待确认").length,
-        pendingSignups: signups.filter((item) => item.status === "待确认").length
-      }),
-      roomBoard: buildRoomBoard(rooms, reservations),
-      recentReservations: reservations.slice(0, 6),
-      recentSignups: signups.slice(0, 6),
-      recentOrders: orders.slice(0, 6),
-      events: events.slice(0, 5).filter((item) => item.deleted !== true && item.visible !== false),
-      dataScope: {
-        limit: DASHBOARD_READ_LIMIT,
-        ordersRead: orders.length,
-        reservationsRead: reservations.length,
-        signupsRead: signups.length,
-        limited: orders.length >= DASHBOARD_READ_LIMIT || reservations.length >= DASHBOARD_READ_LIMIT || signups.length >= DASHBOARD_READ_LIMIT
+    return {
+      ok: true,
+      dashboard: {
+        summary: Object.assign({}, orderSummary, {
+          todayReservations: reservations.filter((item) => item.day === today && item.status !== "已取消").length,
+          todaySignups: signups.filter((item) => dateKey(item.createdAt) === today && item.status !== "已取消").length,
+          newCustomers: customers.filter((item) => dateKey(item.lastSeenAt) === today).length,
+          pendingReservations: reservations.filter((item) => item.status === "待支付" || item.status === "待确认").length,
+          pendingSignups: signups.filter((item) => item.status === "待确认").length
+        }),
+        roomBoard: buildRoomBoard(rooms, reservations),
+        recentReservations: reservations.slice(0, 6),
+        recentSignups: signups.slice(0, 6),
+        recentOrders: orders.slice(0, 6),
+        events: events.slice(0, 5).filter((item) => item.deleted !== true && item.visible !== false),
+        dataScope: {
+          limit: DASHBOARD_READ_LIMIT,
+          ordersRead: orders.length,
+          reservationsRead: reservations.length,
+          signupsRead: signups.length,
+          limited: orders.length >= DASHBOARD_READ_LIMIT || reservations.length >= DASHBOARD_READ_LIMIT || signups.length >= DASHBOARD_READ_LIMIT
+        }
       }
-    }
-  };
+    };
+  });
 }
 
 function recordTimeRank(value) {
@@ -2680,46 +2741,123 @@ function summarizeMembers(members, wallets, recharges, ledger, orders) {
   }).sort((a, b) => recordTimeRank(b.latestAt) - recordTimeRank(a.latestAt) || b.totalSpend - a.totalSpend);
 }
 
-async function listMembers(event) {
-  const keyword = cleanText(event.keyword, 80).toLowerCase();
-  const [members, wallets, recharges, ledger, orders] = await Promise.all([
-    readCollection("members", { limit: 1000 }),
-    readCollection("wallet_accounts", { limit: 1000 }),
-    readCollection("recharge_orders", { orderBy: "createdAt", limit: 1000 }),
-    readCollection("wallet_ledger", { orderBy: "createdAt", limit: 1000 }),
-    readCollection("orders", { orderBy: "createdAt", limit: 1000 })
-  ]);
-  const allMembers = summarizeMembers(members, wallets, recharges, ledger, orders);
-  const filtered = allMembers.filter((member) => {
-    if (!keyword) return true;
-    return [member.name, member.phone, member.cardNo, member.levelName, member.openid]
-      .join(" ")
-      .toLowerCase()
-      .includes(keyword);
+/**
+ * 充值记录列表（会员储值流水）。用于后台资金核对：
+ * 含微信支付单号 transactionId、支付状态、发货信息上传状态（wxShippingUploaded/Error），
+ * 可定位「已支付但资金未结算」的充值单（微信侧冻结）。
+ */
+async function listRecharges(event) {
+  const status = cleanText(event.status, 20);
+  const where = {};
+  if (status && status !== "all") {
+    where.status = status;
+  }
+  const result = await readCollectionPage("recharge_orders", {
+    where,
+    keyword: cleanText(event.keyword, 80),
+    keywordFields: ["orderNo", "rechargeNo", "planTitle", "transactionId"],
+    orderBy: "createdAt",
+    event
   });
-  const currentMonth = todayKey().slice(0, 7);
-  const memberOpenids = new Set(allMembers.map((item) => item.openid).filter(Boolean));
-  const memberIds = new Set(allMembers.map((item) => item.memberId).filter(Boolean));
-  const monthRecharge = (recharges || []).filter((row) => {
-    const belongsToMember = memberOpenids.has(row._openid) || memberIds.has(row.memberId);
-    return belongsToMember && row.payStatus === "paid" && dateKey(row.paidAt || row.updatedAt).slice(0, 7) === currentMonth;
-  }).reduce((sum, row) => sum + number(row.principalFen), 0) / 100;
-  const paged = paginateArray(filtered, event);
+
+  // 批量补全会员昵称/手机号
+  const memberIds = [...new Set((result.items || []).map((row) => row.memberId || "" ).filter(Boolean))];
+  const memberMap = {};
+  if (memberIds.length) {
+    try {
+      const memberRes = await db.collection("members").where({ _id: _.in(memberIds) }).limit(100).get();
+      (memberRes.data || []).forEach((member) => {
+        memberMap[member._id] = member;
+      });
+    } catch (error) {
+      // 会员信息缺失不阻断列表
+    }
+  }
+  const recharges = (result.items || []).map((row) => Object.assign({}, row, {
+    memberName: (memberMap[row.memberId] && (memberMap[row.memberId].nickName || memberMap[row.memberId].nickname)) || "",
+    memberPhone: (memberMap[row.memberId] && memberMap[row.memberId].phone) || ""
+  }));
+
   return {
     ok: true,
-    customers: paged.items,
-    page: paged.page,
-    summary: {
-      totalMembers: allMembers.length,
-      totalBalance: allMembers.reduce((sum, member) => sum + number(member.balance), 0),
-      monthRecharge,
-      matchedMembers: filtered.length
-    },
-    scope: {
-      limit: 1000,
-      limited: [members, wallets, recharges, ledger, orders].some((rows) => rows.length >= 1000)
-    }
+    recharges,
+    page: result.page,
+    summary: await summarizeRecharges(status)
   };
+}
+
+/** 充值汇总（按当前筛选状态）：总额/本月/微信支付/潜在冻结（微信支付且发货未上传） */
+async function summarizeRecharges(status) {
+  const where = {};
+  if (status && status !== "all") {
+    where.status = status;
+  }
+  let rows = [];
+  try {
+    const res = await db.collection("recharge_orders").where(where).limit(1000).get();
+    rows = res.data || [];
+  } catch (error) {
+    rows = [];
+  }
+  const paid = rows.filter((row) => row.payStatus === "paid");
+  const now = new Date();
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+  const pickAmount = (row) => Math.max(0, Number(row.payAmountFen ?? row.principalFen) || 0);
+  const sumFen = (list) => list.reduce((sum, row) => sum + pickAmount(row), 0);
+  return {
+    totalCount: rows.length,
+    paidCount: paid.length,
+    totalRechargeFen: sumFen(paid),
+    monthRechargeFen: sumFen(paid.filter((row) => recordTimeRank(rechargeRecordTime(row)) >= monthStart)),
+    wechatRechargeFen: sumFen(paid.filter((row) => row.transactionId)),
+    // 潜在冻结：微信支付、已支付、发货信息未成功上传且未标记跳过
+    frozenPendingFen: sumFen(paid.filter((row) => row.transactionId && row.wxShippingUploaded !== true && row.wxShippingSkip !== true))
+  };
+}
+
+async function listMembers(event) {
+  const pageKey = `${cleanText(event.keyword, 80)||""}:${Number(event.page)||1}:${Number(event.pageSize)||20}`;
+  return adminCache(`members:${pageKey}`, 3000, async () => {
+    const keyword = cleanText(event.keyword, 80).toLowerCase();
+    const [members, wallets, recharges, ledger, orders] = await Promise.all([
+      readCollection("members", { limit: 1000 }),
+      readCollection("wallet_accounts", { limit: 1000 }),
+      readCollection("recharge_orders", { orderBy: "createdAt", limit: 1000 }),
+      readCollection("wallet_ledger", { orderBy: "createdAt", limit: 1000 }),
+      readCollection("orders", { orderBy: "createdAt", limit: 1000 })
+    ]);
+    const allMembers = summarizeMembers(members, wallets, recharges, ledger, orders);
+    const filtered = allMembers.filter((member) => {
+      if (!keyword) return true;
+      return [member.name, member.phone, member.cardNo, member.levelName, member.openid]
+        .join(" ")
+        .toLowerCase()
+        .includes(keyword);
+    });
+    const currentMonth = todayKey().slice(0, 7);
+    const memberOpenids = new Set(allMembers.map((item) => item.openid).filter(Boolean));
+    const memberIds = new Set(allMembers.map((item) => item.memberId).filter(Boolean));
+    const monthRecharge = (recharges || []).filter((row) => {
+      const belongsToMember = memberOpenids.has(row._openid) || memberIds.has(row.memberId);
+      return belongsToMember && row.payStatus === "paid" && dateKey(row.paidAt || row.updatedAt).slice(0, 7) === currentMonth;
+    }).reduce((sum, row) => sum + number(row.principalFen), 0) / 100;
+    const paged = paginateArray(filtered, event);
+    return {
+      ok: true,
+      customers: paged.items,
+      page: paged.page,
+      summary: {
+        totalMembers: allMembers.length,
+        totalBalance: allMembers.reduce((sum, member) => sum + number(member.balance), 0),
+        monthRecharge,
+        matchedMembers: filtered.length
+      },
+      scope: {
+        limit: 1000,
+        limited: [members, wallets, recharges, ledger, orders].some((rows) => rows.length >= 1000)
+      }
+    };
+  });
 }
 
 async function listCustomers(event) {
@@ -3403,6 +3541,211 @@ async function adjustInventory(event, caller) {
   return { ok: true, beforeStock: before.stock, afterStock };
 }
 
+/**
+ * 会员余额手动调整（如礼盒等非目录商品柜台扣款）。
+ * direction: debit=扣减（默认）/ credit=增加（补偿/赠送）。
+ * 与小程序余额支付同一口径：赠送金优先按比例拆分、CAS 防并发、幂等流水。
+ */
+async function adjustMemberBalance(event, caller) {
+  const data = event.data && typeof event.data === "object" ? event.data : {};
+  const memberId = cleanText(data.memberId || event.memberId, 64);
+  const openid = cleanText(data.openid || event.openid, 64);
+  const amountYuan = Number(data.amountYuan != null ? data.amountYuan : event.amountYuan);
+  const direction = cleanText(data.direction || event.direction, 10) === "credit" ? "credit" : "debit";
+  const reason = cleanText(data.reason || event.reason || event.auditReason, 200);
+  const requestId = cleanText(data.requestId || event.requestId, 64);
+
+  if (!memberId) {
+    return { ok: false, message: "缺少会员 ID" };
+  }
+  if (!Number.isFinite(amountYuan) || amountYuan <= 0 || amountYuan > 1000000) {
+    return { ok: false, message: "请输入有效的调整金额（0.01 ~ 1,000,000）" };
+  }
+  if (!reason) {
+    return { ok: false, message: "余额调整需填写原因（如：礼盒 398 元，非目录商品）" };
+  }
+  if (!requestId) {
+    return { ok: false, message: "缺少操作凭证（requestId），请重试" };
+  }
+
+  await Promise.all([ensureCollection("wallet_accounts"), ensureCollection("wallet_ledger")]);
+
+  let member = null;
+  if (memberId) {
+    const memberResult = await db.collection("members").doc(memberId).get().catch(() => null);
+    member = memberResult && memberResult.data;
+  }
+  if (!member && openid) {
+    const mres = await db.collection("members").where({ _openid: openid }).limit(1).get().catch(() => null);
+    member = mres && mres.data && mres.data[0];
+  }
+  if (!member || member.status !== "active") {
+    return { ok: false, message: "会员不存在或已停用" };
+  }
+
+  let wallet = null;
+  if (member._openid) {
+    const wres = await db.collection("wallet_accounts")
+      .where({ _openid: member._openid, status: "active" })
+      .limit(1)
+      .get();
+    wallet = wres.data && wres.data[0];
+  }
+  if (!wallet && member.walletId) {
+    const wres = await db.collection("wallet_accounts").doc(member.walletId).get().catch(() => null);
+    wallet = wres && wres.data;
+  }
+  if (!wallet) {
+    return { ok: false, message: "未找到该会员的余额账户（可能尚未开通会员钱包）" };
+  }
+
+  const amountFen = Math.round(amountYuan * 100);
+  const walletId = wallet._id;
+  const ledgerId = `manual_${requestId}`;
+
+  // 幂等：同一 requestId 已处理则直接返回，避免重复扣款
+  const existing = await db.collection("wallet_ledger").doc(ledgerId).get().catch(() => null);
+  if (existing && existing.data && existing.data.status === "posted") {
+    return {
+      ok: true,
+      idempotent: true,
+      balanceFen: number(existing.data.balanceAfterFen),
+      balance: money(number(existing.data.balanceAfterFen))
+    };
+  }
+
+  const currentBalanceFen = number(wallet.balanceFen);
+  const principalNow = number(wallet.principalBalanceFen);
+  const bonusNow = number(wallet.bonusBalanceFen);
+  let principalFen = 0;
+  let bonusFen = 0;
+  let balanceAfterFen = 0;
+
+  if (direction === "debit") {
+    const debit = splitWalletDebit({ principalBalanceFen: principalNow, bonusBalanceFen: bonusNow }, amountFen);
+    principalFen = -debit.principalFen;
+    bonusFen = -debit.bonusFen;
+    balanceAfterFen = currentBalanceFen - amountFen;
+  } else {
+    // 手动增加默认计入赠送金
+    bonusFen = amountFen;
+    balanceAfterFen = currentBalanceFen + amountFen;
+  }
+
+  // CAS 更新：余额未变化才允许扣减，防并发双花
+  const claim = await db.collection("wallet_accounts").where({
+    _id: walletId,
+    status: "active",
+    balanceFen: currentBalanceFen
+  }).update({
+    data: direction === "debit"
+      ? {
+        balanceFen: _.inc(-amountFen),
+        principalBalanceFen: _.inc(principalFen),
+        bonusBalanceFen: _.inc(bonusFen),
+        totalSpentFen: _.inc(amountFen),
+        updatedAt: db.serverDate()
+      }
+      : {
+        balanceFen: _.inc(amountFen),
+        bonusBalanceFen: _.inc(amountFen),
+        totalBonusFen: _.inc(amountFen),
+        updatedAt: db.serverDate()
+      }
+  });
+  if (!claim || !claim.stats || number(claim.stats.updated) <= 0) {
+    return { ok: false, message: "会员余额已发生变化，请刷新后重试" };
+  }
+
+  try {
+    await db.collection("wallet_ledger").doc(ledgerId).set({
+      data: {
+        _openid: member._openid || "",
+        walletId,
+        memberId,
+        type: "balance_adjustment",
+        direction,
+        amountFen: direction === "debit" ? -amountFen : amountFen,
+        principalFen,
+        bonusFen,
+        status: "posted",
+        balanceAfterFen,
+        reason,
+        adminUid: caller.uid || "",
+        adminName: caller.username || "",
+        requestId,
+        createdAt: db.serverDate(),
+        updatedAt: db.serverDate()
+      }
+    });
+  } catch (ledgerError) {
+    // 流水写入失败则回滚余额，避免只扣钱不落账
+    try {
+      await db.collection("wallet_accounts").doc(walletId).update({
+        data: direction === "debit"
+          ? {
+            balanceFen: _.inc(amountFen),
+            principalBalanceFen: _.inc(-principalFen),
+            bonusBalanceFen: _.inc(-bonusFen),
+            totalSpentFen: _.inc(-amountFen),
+            updatedAt: db.serverDate()
+          }
+          : {
+            balanceFen: _.inc(-amountFen),
+            bonusBalanceFen: _.inc(-amountFen),
+            totalBonusFen: _.inc(-amountFen),
+            updatedAt: db.serverDate()
+          }
+      });
+    } catch (rollbackError) {
+      // 保留原始错误
+    }
+    return { ok: false, message: "流水写入失败，已回滚，请重试" };
+  }
+
+  await writeAdminAuditLog(caller, "adjustMemberBalance", {
+    memberId,
+    memberName: cleanText(member.name || member.nickName || member.nickname, 40),
+    phone: cleanText(member.phone, 20),
+    direction,
+    amountYuan,
+    reason,
+    balanceAfterFen,
+    requestId
+  });
+
+  return {
+    ok: true,
+    balanceFen: balanceAfterFen,
+    balance: money(balanceAfterFen),
+    requestId
+  };
+}
+
+/** 余额扣减拆分：赠送金优先，按比例分摊（与小程序余额支付同一口径）。 */
+function splitWalletDebit(wallet, amountFen) {
+  const principal = Math.max(0, number(wallet.principalBalanceFen));
+  const bonus = Math.max(0, number(wallet.bonusBalanceFen));
+  const balance = principal + bonus;
+  if (balance < amountFen) {
+    throw new Error("会员余额不足，无法扣减");
+  }
+  if (!amountFen || !balance) {
+    return { principalFen: 0, bonusFen: 0 };
+  }
+  let principalFen = Math.round(amountFen * principal / balance);
+  let bonusFen = amountFen - principalFen;
+  if (principalFen > principal) {
+    principalFen = principal;
+    bonusFen = amountFen - principalFen;
+  }
+  if (bonusFen > bonus) {
+    bonusFen = bonus;
+    principalFen = amountFen - bonusFen;
+  }
+  return { principalFen, bonusFen };
+}
+
 async function listAfterSales(event) {
   const status = cleanText(event.status, 30);
   const keyword = cleanText(event.keyword, 80);
@@ -3430,6 +3773,163 @@ async function listAfterSales(event) {
   });
   const paged = paginateArray(items, event);
   return { ok: true, orders: paged.items, page: paged.page };
+}
+
+/** 自选礼盒配置列表（后台商品管理 → 礼盒） */
+async function listGiftBoxPlans() {
+  await ensureCollection("gift_box_plans");
+  const rows = await readCollection("gift_box_plans", { orderBy: "sort", order: "asc", limit: 100 });
+  return {
+    ok: true,
+    plans: (rows || []).filter((plan) => plan.removed !== true).map((plan) => ({
+      _id: plan._id,
+      id: plan.id,
+      name: plan.name || "",
+      description: plan.description || "",
+      images: Array.isArray(plan.images) ? plan.images : (plan.image ? [plan.image] : []),
+      image: plan.image || (plan.images && plan.images[0]) || "",
+      category: plan.category || "礼盒",
+      priceMode: plan.priceMode || "per_brew",
+      boxFeeFen: Math.max(0, Number(plan.boxFeeFen) || 0),
+      selection: plan.selection || {},
+      stock: Math.max(0, Number(plan.stock) || 0),
+      lockedStock: Math.max(0, Number(plan.lockedStock) || 0),
+      soldStock: Math.max(0, Number(plan.soldStock) || 0),
+      pool: Array.isArray(plan.pool) ? plan.pool : [],
+      visible: plan.visible !== false,
+      sort: Number(plan.sort) || 0,
+      removed: plan.removed === true,
+      createdAt: plan.createdAt || null,
+      updatedAt: plan.updatedAt || null
+    }))
+  };
+}
+
+/** 保存自选礼盒配置（新建/编辑） */
+async function saveGiftBoxPlan(event, caller) {
+  const data = event.data && typeof event.data === "object" ? event.data : event;
+  const id = cleanText(data.id || data.planId, 40);
+  const name = cleanText(data.name, 60);
+  const description = cleanText(data.description, 1000);
+  const priceMode = data.priceMode === "whole_box" ? "whole_box" : "per_brew";
+  const boxFeeFen = Math.max(0, Math.round(Number(data.boxFeeFen) || 0));
+  const selection = data.selection && typeof data.selection === "object" ? data.selection : {};
+  const pool = Array.isArray(data.pool) ? data.pool : [];
+  const stock = Math.max(0, Math.round(Number(data.stock) || 0));
+  const visible = data.visible !== false;
+  const sort = Math.max(0, Number(data.sort) || 0);
+  const images = Array.isArray(data.images) ? data.images.map((v) => cleanText(v, 500)).filter(Boolean) : [];
+
+  if (!name) {
+    return { ok: false, message: "请填写礼盒名称" };
+  }
+  const mode = selection.mode === "double" ? "double" : "single";
+  const minTypes = Math.max(1, Math.min(9, Number(selection.minTypes) || (mode === "double" ? 2 : 1)));
+  const maxTypes = Math.max(minTypes, Math.min(9, Number(selection.maxTypes) || minTypes));
+  const brewsPerType = Math.max(1, Math.min(99, Number(selection.brewsPerType) || 1));
+  const allowDuplicate = selection.allowDuplicate === true;
+  const note = cleanText(selection.note, 200);
+  if (!pool.length) {
+    return { ok: false, message: "请至少添加一款可选茶品" };
+  }
+  for (const tea of pool) {
+    if (!cleanText(tea.teaId, 40)) {
+      return { ok: false, message: "茶池条目缺少 teaId" };
+    }
+    if (Math.round(Number(tea.priceFen) || 0) <= 0) {
+      return { ok: false, message: `茶池「${cleanText(tea.name, 20)}」价格需大于 0` };
+    }
+  }
+
+  await ensureCollection("gift_box_plans");
+  const normalized = {
+    id,
+    name,
+    description,
+    images,
+    image: images[0] || "",
+    category: cleanText(data.category, 20) || "礼盒",
+    priceMode,
+    boxFeeFen,
+    selection: {
+      mode,
+      minTypes,
+      maxTypes,
+      brewsPerType,
+      allowDuplicate,
+      note
+    },
+    stock,
+    lockedStock: 0,
+    soldStock: 0,
+    pool: pool.map((tea) => ({
+      teaId: cleanText(tea.teaId, 40),
+      name: cleanText(tea.name, 60),
+      priceFen: Math.max(0, Math.round(Number(tea.priceFen) || 0))
+    })),
+    visible,
+    sort,
+    removed: false,
+    updatedAt: db.serverDate()
+  };
+
+  let planId = "";
+  if (id) {
+    const existing = await db.collection("gift_box_plans").where({ id }).limit(1).get().catch(() => null);
+    const row = existing && existing.data && existing.data[0];
+    if (row) {
+      planId = row._id;
+      // 保存时保留已锁定/已售库存，避免覆盖丢失
+      normalized.lockedStock = Math.max(0, Number(row.lockedStock) || 0);
+      normalized.soldStock = Math.max(0, Number(row.soldStock) || 0);
+      await db.collection("gift_box_plans").doc(row._id).update({ data: normalized });
+    }
+  }
+  if (!planId) {
+    const addResult = await db.collection("gift_box_plans").add({
+      data: Object.assign({}, normalized, {
+        id: id || `giftbox-${Date.now().toString(36)}`,
+        createdAt: db.serverDate()
+      })
+    });
+    planId = addResult._id;
+  }
+
+  await writeAdminAuditLog(caller, "saveGiftBoxPlan", {
+    id: normalized.id,
+    name,
+    priceMode,
+    poolCount: pool.length,
+    visible
+  });
+  return { ok: true, planId, id: normalized.id };
+}
+
+/** 删除自选礼盒配置（软删） */
+async function removeGiftBoxPlan(event, caller) {
+  const id = cleanText(event.id || (event.data && event.data.id), 40);
+  const reason = cleanText(event.reason || event.auditReason || (event.data && event.data.reason), 200);
+  if (!id) {
+    return { ok: false, message: "缺少礼盒 ID" };
+  }
+  if (!reason) {
+    return { ok: false, message: "删除礼盒需填写原因" };
+  }
+  await ensureCollection("gift_box_plans");
+  const existing = await db.collection("gift_box_plans").where({ id }).limit(1).get().catch(() => null);
+  const row = existing && existing.data && existing.data[0];
+  if (!row) {
+    return { ok: false, message: "礼盒不存在" };
+  }
+  await db.collection("gift_box_plans").doc(row._id).update({
+    data: { removed: true, updatedAt: db.serverDate() }
+  });
+  await writeAdminAuditLog(caller, "removeGiftBoxPlan", {
+    id,
+    name: cleanText(row.name, 60),
+    reason
+  });
+  return { ok: true };
 }
 
 async function updateAfterSale(event, caller) {
@@ -3872,13 +4372,13 @@ function normalizeSettings(data = {}) {
     memberPointRate: Math.max(0, Number(data.memberPointRate) || 1),
     levelOneName: cleanText(data.levelOneName, 20) || "雅客会员",
     levelOneMinSpend: Math.max(0, Number(data.levelOneMinSpend) || 0),
-    levelOneDiscountRate: Math.min(1, Math.max(0.01, Number(data.levelOneDiscountRate) || 0.98)),
+    levelOneDiscountRate: Math.min(1, Math.max(0.01, Number(data.levelOneDiscountRate) || 1)),
     levelTwoName: cleanText(data.levelTwoName, 20) || "臻享会员",
     levelTwoMinSpend: Math.max(0, Number(data.levelTwoMinSpend) || 1600),
-    levelTwoDiscountRate: Math.min(1, Math.max(0.01, Number(data.levelTwoDiscountRate) || 0.95)),
+    levelTwoDiscountRate: Math.min(1, Math.max(0.01, Number(data.levelTwoDiscountRate) || 1)),
     levelThreeName: cleanText(data.levelThreeName, 20) || "山房会员",
     levelThreeMinSpend: Math.max(0, Number(data.levelThreeMinSpend) || 5000),
-    levelThreeDiscountRate: Math.min(1, Math.max(0.01, Number(data.levelThreeDiscountRate) || 0.92)),
+    levelThreeDiscountRate: Math.min(1, Math.max(0.01, Number(data.levelThreeDiscountRate) || 1)),
     orderPaidTemplateId: cleanText(data.orderPaidTemplateId, 80),
     orderPaidPage: cleanText(data.orderPaidPage, 120) || "pages/profile/index",
     orderShippedTemplateId: cleanText(data.orderShippedTemplateId, 80),
@@ -4409,7 +4909,62 @@ async function downloadTableQrFile(event) {
   };
 }
 
+/** 朋友分享码：scene=share → 首页；生成后固定覆盖上传到 mp-assets/share/share-qr.png */
+async function getShareQr(event, caller) {
+  const cloudPath = "mp-assets/share/share-qr.png";
+  const qr = await wxGetShareQr(cloud);
+  if (!qr.ok) {
+    return { ok: false, message: qr.errmsg || "分享码生成失败" };
+  }
+  let up;
+  try {
+    up = await cloud.uploadFile({ cloudPath, fileContent: qr.buffer });
+  } catch (error) {
+    return { ok: false, message: `分享码上传失败：${error.message || error}` };
+  }
+  const fileID = up.fileID || "";
+  let url = "";
+  if (fileID) {
+    try {
+      const urlRes = await cloud.getTempFileURL({ fileList: [fileID] });
+      url = (urlRes.fileList && urlRes.fileList[0] && urlRes.fileList[0].tempFileURL) || "";
+    } catch (error) {
+      url = "";
+    }
+  }
+  await writeAdminAuditLog(caller, "getShareQr", {
+    ok: Boolean(fileID),
+    message: url ? "分享码已生成" : "分享码已生成但取临时链接失败"
+  });
+  return { ok: Boolean(fileID), fileID, url, scene: "share" };
+}
+
+/** 下载分享码（base64，绕开云存储 CORS） */
+async function downloadShareQrFile(event) {
+  const fileID = cleanText(event.data && event.data.fileID, 500);
+  if (!fileID || fileID.indexOf("cloud://") !== 0) {
+    return { ok: false, message: "缺少有效的分享码文件" };
+  }
+  let result;
+  try {
+    result = await cloud.downloadFile({ fileID });
+  } catch (error) {
+    return { ok: false, message: "文件读取失败，请重新生成分享码" };
+  }
+  const buffer = result && result.fileContent;
+  if (!buffer) {
+    return { ok: false, message: "文件内容为空" };
+  }
+  return {
+    ok: true,
+    contentType: "image/png",
+    base64: Buffer.from(buffer).toString("base64"),
+    fileName: "禾煦朋友分享码.png"
+  };
+}
+
 exports.main = async (event = {}, context = {}) => {
+  await hydrateEnv(cloud);
   if (event.action === "health") {
     return { ok: true, name: "manageOperations" };
   }
@@ -4533,6 +5088,11 @@ exports.main = async (event = {}, context = {}) => {
       await writeExportAuditLog(caller, event, action, "用户", response.page);
       return response;
     }
+    if (action === "listRecharges") {
+      const response = await listRecharges(event);
+      await writeExportAuditLog(caller, event, action, "充值记录", response.page);
+      return response;
+    }
     if (action === "deleteCustomerData") {
       return await deleteCustomerData(event, caller);
     }
@@ -4551,6 +5111,18 @@ exports.main = async (event = {}, context = {}) => {
     }
     if (action === "adjustInventory") {
       return await adjustInventory(event, caller);
+    }
+    if (action === "adjustMemberBalance") {
+      return await adjustMemberBalance(event, caller);
+    }
+    if (action === "listGiftBoxPlans") {
+      return await listGiftBoxPlans();
+    }
+    if (action === "saveGiftBoxPlan") {
+      return await saveGiftBoxPlan(event, caller);
+    }
+    if (action === "removeGiftBoxPlan") {
+      return await removeGiftBoxPlan(event, caller);
     }
     if (action === "listAfterSales") {
       const response = await listAfterSales(event);
@@ -4601,6 +5173,12 @@ exports.main = async (event = {}, context = {}) => {
     }
     if (action === "downloadTableQrFile") {
       return await downloadTableQrFile(event);
+    }
+    if (action === "getShareQr") {
+      return await getShareQr(event, caller);
+    }
+    if (action === "downloadShareQrFile") {
+      return await downloadShareQrFile(event);
     }
     if (action === "getSystemStatus") {
       return await getSystemStatus(event);

@@ -2,13 +2,15 @@ const { drinks, teaProducts, rooms, events } = require("../data/catalog");
 const { localImage } = require("../config/assets");
 const { isEventListVisible } = require("./eventStatus");
 
-// v2 清理旧版将 cloud:// 改写为未配置 CDN 域名的图片缓存。
-const CATALOG_CACHE_KEY = "sanmuhe_catalog_cache_v2";
+// v4 清理旧版把首页精简预拉取误当完整商城目录写入的污染缓存。
+const CATALOG_CACHE_KEY = "sanmuhe_catalog_cache_v4";
 const EVENTS_CACHE_KEY = "sanmuhe_events_cache_v2";
 /** 失败回落只用近期成功快照，避免刚下架的货长期留在本地 */
 const CATALOG_CACHE_TTL_MS = 10 * 60 * 1000;
 /** 首屏与弱网回退可展示的缓存上限；云端数据会在后台立即刷新。 */
 const CATALOG_CACHE_MAX_STALE_MS = 60 * 60 * 1000;
+/** 30 秒内的缓存直接返回（切 tab 秒开，不触发云函数/冷启动） */
+const CATALOG_STALE_RETURN_MS = 30 * 1000;
 let catalogInFlight = null;
 
 function isCacheFresh(cachedAt) {
@@ -27,6 +29,7 @@ function emptyCatalog() {
     rooms: [],
     events: [],
     productCategories: [],
+    giftBoxes: [],
     content: {
       homeSlides: []
     },
@@ -42,16 +45,18 @@ function withCatalogMeta(catalog, source) {
     rooms: Array.isArray(next.rooms) ? next.rooms : [],
     events: Array.isArray(next.events) ? next.events : [],
     productCategories: Array.isArray(next.productCategories) ? next.productCategories : [],
+    giftBoxes: Array.isArray(next.giftBoxes) ? next.giftBoxes : [],
     content: next.content || { homeSlides: [] },
     settings: next.settings || null,
     fromCloud: source === "cloud",
     fromCache: source === "cache",
+    isPartial: next.isPartial === true,
     source,
     catalogError: source === "error"
   };
 }
 
-function writeCatalogCache(catalog) {
+function writeCatalogCache(catalog, options = {}) {
   try {
     wx.setStorageSync(CATALOG_CACHE_KEY, {
       drinks: catalog.drinks || [],
@@ -59,8 +64,10 @@ function writeCatalogCache(catalog) {
       rooms: catalog.rooms || [],
       events: catalog.events || [],
       productCategories: catalog.productCategories || [],
+      giftBoxes: Array.isArray(catalog.giftBoxes) ? catalog.giftBoxes : [],
       content: catalog.content || { homeSlides: [] },
       settings: catalog.settings || null,
+      isPartial: options.isPartial === true,
       cachedAt: Date.now()
     });
   } catch (error) {
@@ -80,8 +87,10 @@ function readCatalogCache() {
       rooms: Array.isArray(cached.rooms) ? cached.rooms : [],
       events: Array.isArray(cached.events) ? cached.events : [],
       productCategories: Array.isArray(cached.productCategories) ? cached.productCategories : [],
+      giftBoxes: Array.isArray(cached.giftBoxes) ? cached.giftBoxes : [],
       content: cached.content || { homeSlides: [] },
       settings: cached.settings || null,
+      isPartial: cached.isPartial === true,
       cachedAt: Number(cached.cachedAt) || 0
     };
   } catch (error) {
@@ -192,8 +201,10 @@ function enrichCatalog(catalog) {
     rooms: normalizeCatalogList(source, "rooms", rooms),
     events: visibleEvents(normalizeCatalogList(source, "events", events)),
     productCategories: Array.isArray(source.productCategories) ? source.productCategories : [],
+    giftBoxes: Array.isArray(source.giftBoxes) ? source.giftBoxes : [],
     content: source.content || { homeSlides: [] },
-    settings: source.settings || null
+    settings: source.settings || null,
+    isPartial: source.isPartial === true
   };
 }
 
@@ -213,34 +224,58 @@ function callCloud(name, data) {
   }).then((res) => res.result || {});
 }
 
-function getCatalog() {
-  if (!catalogInFlight) {
-    catalogInFlight = callCloud("getCatalog")
-      .then((result) => {
-        const catalog = withCatalogMeta(enrichCatalog(result.catalog || {}), "cloud");
-        writeCatalogCache(catalog);
-        writeEventsCache(catalog.events);
-        return catalog;
-      })
-      .catch(() => {
-        // stale-if-error：首屏已展示的近期缓存不能因刷新失败被空货架覆盖。
-        const cachedCatalog = getCachedCatalog();
-        if (cachedCatalog) {
-          return cachedCatalog;
-        }
-        return withCatalogMeta(emptyCatalog(), "error");
-      });
-    catalogInFlight.finally(() => {
-      catalogInFlight = null;
+function fetchCatalogFromCloud() {
+  catalogInFlight = callCloud("getCatalog")
+    .then((result) => {
+      const catalog = withCatalogMeta(enrichCatalog(result.catalog || {}), "cloud");
+      writeCatalogCache(catalog);
+      writeEventsCache(catalog.events);
+      return catalog;
+    })
+    .catch(() => {
+      // stale-if-error：首屏已展示的近期缓存不能因刷新失败被空货架覆盖。
+      const cachedCatalog = getCachedCatalog();
+      if (cachedCatalog) {
+        return cachedCatalog;
+      }
+      return withCatalogMeta(emptyCatalog(), "error");
     });
-  }
+  catalogInFlight.finally(() => {
+    catalogInFlight = null;
+  });
   return catalogInFlight;
 }
 
+function getCatalog() {
+  if (catalogInFlight) {
+    return catalogInFlight;
+  }
+  const raw = readCatalogCache();
+  const cacheAge = raw && raw.cachedAt ? Date.now() - raw.cachedAt : Infinity;
+  if (raw && raw.isPartial) {
+    // 首页数据预拉取只含少量精选条目，绝不能当作完整商城目录返回。
+    return fetchCatalogFromCloud();
+  }
+  if (raw && cacheAge <= CATALOG_STALE_RETURN_MS) {
+    // 30 秒内：直接用缓存，不发请求（底部菜单切换秒开）
+    return Promise.resolve(withCatalogMeta(enrichCatalog(raw), "cache"));
+  }
+  if (raw && cacheAge <= CATALOG_CACHE_TTL_MS) {
+    // 30 秒 ~ 10 分钟：先返回缓存，后台静默刷新，不阻塞 UI
+    const snapshot = withCatalogMeta(enrichCatalog(raw), "cache");
+    fetchCatalogFromCloud().catch(() => {});
+    return Promise.resolve(snapshot);
+  }
+  return fetchCatalogFromCloud();
+}
+
 /** 为首屏提供最近一次货架快照，随后由 getCatalog 在后台刷新。 */
-function getCachedCatalog() {
+function getCachedCatalog(options = {}) {
   const cached = readCatalogCache();
   if (!cached || !cached.cachedAt || Date.now() - cached.cachedAt > CATALOG_CACHE_MAX_STALE_MS) {
+    return null;
+  }
+  if (options.fullOnly === true && cached.isPartial) {
     return null;
   }
   return withCatalogMeta(enrichCatalog(cached), "cache");
@@ -248,6 +283,40 @@ function getCachedCatalog() {
 
 function prefetchCatalog() {
   return getCatalog();
+}
+
+/**
+ * 微信「数据预拉取」接入：把微信后台预拉取到的首页目录数据写入本地缓存，
+ * 首页启动时 getCachedCatalog 直接命中，秒开无需等云函数。
+ * @param {object|string} payload wx.getBackgroundFetchData 的 fetchedData
+ * @returns {boolean} 是否成功写入
+ */
+function applyBackgroundPrefetch(payload) {
+  try {
+    let data = payload;
+    if (typeof payload === "string" && payload.trim()) {
+      data = JSON.parse(payload);
+    }
+    if (!data || typeof data !== "object") {
+      return false;
+    }
+    // 兼容两种返回结构：{catalog:{...}} 或 {prefetch:{...}}
+    const catalog = (data.catalog && typeof data.catalog === "object" ? data.catalog : null)
+      || (data.prefetch && typeof data.prefetch === "object" ? data.prefetch : null)
+      || null;
+    if (!catalog || typeof catalog !== "object") {
+      return false;
+    }
+    const current = readCatalogCache();
+    // 预拉取是首页精简快照。晚到的回调不能覆盖已经成功拉到的全量目录。
+    if (current && !current.isPartial) {
+      return true;
+    }
+    writeCatalogCache(catalog, { isPartial: true });
+    return true;
+  } catch (error) {
+    return false;
+  }
 }
 
 function listEvents() {
@@ -526,6 +595,7 @@ function saveSubscription(subscriptions, templates) {
 
 module.exports = {
   activateMember,
+  applyBackgroundPrefetch,
   createEvent,
   createOrder,
   createPayment,

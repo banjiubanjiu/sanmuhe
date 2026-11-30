@@ -234,6 +234,7 @@
   width: 100%;
   height: 138rpx;
   display: block;
+  overflow: hidden;
   background: #ece8df;
 }
 
@@ -362,4 +363,3 @@
   line-height: 1;
   box-sizing: border-box;
 }
-

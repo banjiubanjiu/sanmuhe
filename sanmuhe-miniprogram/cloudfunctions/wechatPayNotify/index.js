@@ -1,6 +1,7 @@
 const http = require("http");
 const crypto = require("crypto");
 const cloud = require("wx-server-sdk");
+const { hydrateEnv } = require("./secrets");
 const {
   sendWeComOrderNotification,
   sendWeComRechargeNotification
@@ -19,9 +20,9 @@ cloud.init({
 const db = cloud.database();
 const _ = db.command;
 const DEFAULT_MEMBER_LEVELS = [
-  { tier: "雅客会员", minSpend: 0, discountRate: 0.98 },
-  { tier: "臻享会员", minSpend: 1600, discountRate: 0.95 },
-  { tier: "山房会员", minSpend: 5000, discountRate: 0.92 }
+  { tier: "雅客会员", minSpend: 0, discountRate: 1 },
+  { tier: "臻享会员", minSpend: 1600, discountRate: 1 },
+  { tier: "山房会员", minSpend: 5000, discountRate: 1 }
 ];
 
 async function ensureCollection(name) {
@@ -155,6 +156,11 @@ function dbUpdatedCount(result) {
     return Number(result.updated) || 0;
   }
   return 0;
+}
+
+function normalizePayMode(value) {
+  const mode = String(value || "").trim().toLowerCase();
+  return mode === "wallet" ? "balance" : mode;
 }
 
 async function findOrder(outTradeNo) {
@@ -533,11 +539,26 @@ async function handleReservationSuccess(transaction, reservation) {
     });
     throw new Error("预约支付金额不一致");
   }
+  const reservationPayMode = normalizePayMode(reservation.payMode);
+  if (reservation.payStatus === "paid" && reservationPayMode === "balance") {
+    await db.collection("reservations").doc(reservation._id).update({
+      data: {
+        payStatus: "paid_exception",
+        status: "异常待处理",
+        transactionId: transaction.transaction_id || "",
+        paymentError: "余额已扣款后又收到微信支付成功通知，需人工原路处理重复付款",
+        paymentRaw: transaction,
+        updatedAt: db.serverDate()
+      }
+    });
+    return;
+  }
   if (reservation.payStatus === "paid") {
     return;
   }
 
-  if (reservation.payStatus !== "pending" || reservation.status !== "待支付") {
+  if ((reservationPayMode && reservationPayMode !== "wechat") ||
+      reservation.payStatus !== "pending" || reservation.status !== "待支付") {
     await db.collection("reservations").doc(reservation._id).update({
       data: {
         payStatus: "paid_exception",
@@ -550,21 +571,58 @@ async function handleReservationSuccess(transaction, reservation) {
     return;
   }
 
-  const claim = await db.collection("reservations").where({
+  let claim = await db.collection("reservations").where({
     _id: reservation._id,
     payStatus: "pending",
-    status: "待支付"
+    status: "待支付",
+    payMode: "wechat"
   }).update({
     data: {
       payStatus: "confirming",
+      payMode: "wechat",
       updatedAt: db.serverDate()
     }
   });
 
+  // 兼容 payMode 上线前已创建的预约；新单在下单前已经原子写入 wechat。
+  if (dbUpdatedCount(claim) <= 0 && !reservationPayMode) {
+    for (const payMode of [_.exists(false), "", null]) {
+      claim = await db.collection("reservations").where({
+        _id: reservation._id,
+        payStatus: "pending",
+        status: "待支付",
+        payMode
+      }).update({
+        data: {
+          payStatus: "confirming",
+          payMode: "wechat",
+          paymentChannelClaimedAt: db.serverDate(),
+          updatedAt: db.serverDate()
+        }
+      });
+      if (dbUpdatedCount(claim) > 0) break;
+    }
+  }
+
   if (dbUpdatedCount(claim) <= 0) {
     const latest = await db.collection("reservations").doc(reservation._id).get();
     const latestData = latest.data || {};
-    if (latestData.payStatus === "paid" || latestData.payStatus === "confirming") {
+    const latestPayMode = normalizePayMode(latestData.payMode);
+    if ((latestData.payStatus === "paid" || latestData.payStatus === "confirming") &&
+        latestPayMode === "wechat") {
+      return;
+    }
+    if (latestPayMode === "balance") {
+      await db.collection("reservations").doc(reservation._id).update({
+        data: {
+          payStatus: "paid_exception",
+          status: "异常待处理",
+          transactionId: transaction.transaction_id || "",
+          paymentError: "余额支付渠道已占用但微信仍支付成功，需人工原路处理重复付款",
+          paymentRaw: transaction,
+          updatedAt: db.serverDate()
+        }
+      });
       return;
     }
     throw new Error("预约支付确认抢占失败，等待微信重试通知");
@@ -573,6 +631,7 @@ async function handleReservationSuccess(transaction, reservation) {
   const paidReservationPatch = {
     status: "已确认",
     payStatus: "paid",
+    payMode: "wechat",
     transactionId: transaction.transaction_id || "",
     tradeType: transaction.trade_type || "JSAPI",
     paidAt: transaction.success_time ? new Date(transaction.success_time) : db.serverDate(),
@@ -653,6 +712,37 @@ async function handleRechargeSuccess(transaction, recharge) {
     throw new Error("充值支付金额不一致");
   }
   if (recharge.payStatus === "paid") {
+    // 主动查单可能先完成入账；回调仍需补传虚拟发货，避免资金长期停在待结算账户。
+    if (recharge.wxShippingUploaded !== true) {
+      try {
+        const transactionId = String(recharge.transactionId || transaction.transaction_id || "");
+        const wxShipping = await uploadVirtualShipping(
+          cloud,
+          Object.assign({}, recharge, { transactionId, _openid: recharge._openid }),
+          recharge.planTitle || "会员储值"
+        );
+        const wxFields = shippingResultFields(wxShipping);
+        const updateResult = await db.collection("recharge_orders").doc(recharge._id).update({
+          data: Object.assign({}, wxFields, {
+            wxShippingUploadedAt: wxFields.wxShippingUploaded ? db.serverDate() : recharge.wxShippingUploadedAt || null,
+            wxShippingLastAttemptAt: db.serverDate(),
+            updatedAt: db.serverDate()
+          })
+        });
+        if (dbUpdatedCount(updateResult) <= 0) {
+          throw new Error("充值发货状态写回失败");
+        }
+      } catch (error) {
+        await db.collection("recharge_orders").doc(recharge._id).update({
+          data: {
+            wxShippingUploaded: false,
+            wxShippingError: String((error && error.message) || error).slice(0, 300),
+            wxShippingLastAttemptAt: db.serverDate(),
+            updatedAt: db.serverDate()
+          }
+        });
+      }
+    }
     return;
   }
 
@@ -975,6 +1065,7 @@ async function processNotifyPayload(headers, rawBody) {
  * event.httpMethod / event.headers / event.body
  */
 exports.main = async (event = {}, context = {}) => {
+  await hydrateEnv(cloud);
   try {
     const method = String(event.httpMethod || event.requestContext && event.requestContext.httpMethod || "POST").toUpperCase();
     if (method === "GET") {

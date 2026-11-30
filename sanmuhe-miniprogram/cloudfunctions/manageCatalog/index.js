@@ -17,6 +17,7 @@ const allowedCollections = {
 };
 
 const PRODUCT_CATEGORY_CHANNELS = new Set(["tea_products", "drinks"]);
+const TEA_PRODUCT_TYPES = new Set(["simple", "fixed_giftbox"]);
 const IMAGE_FIELDS = new Set(["image", "thumb", "detailImage"]);
 /** cloud:// fileID 前缀约 80 字，后台上传路径常超过 120 */
 const IMAGE_REF_MAX = 500;
@@ -432,6 +433,33 @@ function normalizePayload(collection, payload) {
       data[field] = cleanText(source[field], max);
     }
   }
+  // productType 是零售商品类型，不得写入堂饮、活动等集合。
+  if (collection === "tea_products" && source.productType !== undefined) {
+    data.productType = cleanText(source.productType, 40);
+  }
+
+  // 商品后台只有一个主图入口；即使旧版后台仍提交旧 thumb，也以新主图为准。
+  if ((collection === "tea_products" || collection === "drinks") && data.image) {
+    data.thumb = data.image;
+  }
+
+  // 多图：images 数组（第一张即主图，由前端保证顺序；旧数据无 images 时回退单图）
+  if (Array.isArray(source.images)) {
+    const imageList = source.images
+      .map((item) => cleanText(item, IMAGE_REF_MAX))
+      .filter(Boolean)
+      .slice(0, 9);
+    imageList.forEach((item) => assertImageRef(item, "商品图片"));
+    if (imageList.length) {
+      data.images = imageList;
+      data.image = imageList[0];
+      if (collection === "tea_products" || collection === "drinks") {
+        data.thumb = imageList[0];
+      }
+    } else {
+      data.images = [];
+    }
+  }
 
   if (source.price !== undefined) {
     data.price = Math.max(0, Number(source.price) || 0);
@@ -560,6 +588,13 @@ function validateCatalogPayload(collection, payload, source = {}, options = {}) 
       assertImageRef(payload[field], field === "detailImage" ? "详情图片" : "图片地址");
     }
   });
+
+  if (collection === "tea_products" && source.productType !== undefined) {
+    const productType = cleanText(payload.productType, 40);
+    if (!TEA_PRODUCT_TYPES.has(productType)) {
+      invalidInput("商品类型须为普通商品或固定礼盒");
+    }
+  }
 
   if (collection === "product_categories") {
     const channel = cleanText(payload.channel || existing.channel, 40);

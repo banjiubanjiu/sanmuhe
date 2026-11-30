@@ -59,10 +59,7 @@ function verifySource() {
     "DRINK_CATEGORY_PRESETS",
     "EVENT_CATEGORY_PRESETS",
     "EVENT_STATUS_OPTIONS",
-    "ROOM_STATUS_OPTIONS",
     "CONTENT_TYPE_OPTIONS",
-    "CONTENT_LINK_TYPE_OPTIONS",
-    "CONTENT_PAGE_OPTIONS",
     "catalogCategoryChoice",
     "openInventoryDrawer",
     'v-model="catalogCategoryChoice"',
@@ -72,6 +69,9 @@ function verifySource() {
     "请选择商品",
     "image-dropzone",
     "点击上传主图",
+    'forms.catalog.image = list[0] || "";',
+    'forms.catalog.thumb = list[0] || "";',
+    "forms.catalog.thumb = forms.catalog.image;",
     "closeCatalogDrawer();"
   ], "App.vue source");
   assertExcludes(src, [
@@ -106,7 +106,6 @@ function verifyBuiltBundle() {
   const js = readFileSync(jsPath, "utf8");
   assertIncludes(js, [
     "自定义…",
-    "自定义路径",
     "__custom__",
     "请选择商品",
     "养心茶会",

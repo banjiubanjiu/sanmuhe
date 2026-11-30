@@ -1,10 +1,30 @@
 # Project Rules
 
+## 小程序版本号管理（上传约定，务必先读）
+
+**当前版本：`1.10.2`**（2026-08-30 按用户指定版本号重新上传的开发版；含：图片切换不可感知优化、CloudBase WebP 缩略图与预加载、商品详情渐进显示、页面分享体验及 CloudBase 分享封面 URL 修复。状态：待设体验版 → 提审发布）。
+
+上传命令（在 `sanmuhe-miniprogram/` 目录执行）：
+
+```bash
+VERSION="1.10.2" DESC="变更摘要" node ../scripts/upload-trial-miniprogram.mjs
+```
+
+规则：
+
+- **版本号以用户指定为准**（用户说「版本号 1.08」就用 `1.08`）。用户未指定时**不要**自作主张用日期版本号，先确认或询问；上传脚本默认 `0.1.<yyyymmdd>` 仅作兜底。
+- 每次上传后**立即更新本节的「当前版本」与变更摘要**，避免下次搞混。
+- 通常不要重复使用版本号；若用户明确指定则以用户要求为准。已用：`0.1.20260828`、`0.1.20260829`、`0.1.20260830`（可忽略）、`1.08`（含礼盒丢失 bug，勿用）、`1.09`（含完整礼盒展示、图片、自选茶卡无缩略图和无产地占位修复）、`1.10.2`（当前，已按用户要求重传；含图片切换优化、页面分享体验与云图片封面修复）。
+- 上传 ≠ 发布：设体验版需在公众平台「版本管理 → 选为体验版」；顾客生效需「提审 → 发布」。
+- 上传前先跑 `node --check` 校验改动过的 JS；包体超限时先查 `du -h --max-depth=1`。
+
 ## Environment Links (找后台/控制台先看这里)
 
 - 经营后台（管理面板 Web）: `https://cloudbase-d2gq023qn50e9d82f-1458290161.tcloudbaseapp.com/`（注意域名带 `-1458290161` 后缀，缺后缀会 418）
 - CloudBase 控制台: `https://console.cloud.tencent.com/tcb/env/index?envId=cloudbase-d2gq023qn50e9d82f`
 - envId: `cloudbase-d2gq023qn50e9d82f`；完整环境信息、静态托管部署命令见 `docs/环境与链接.md`
+- 微信支付接入角色：普通商户直连（商户自行申请商户号并收款），排查及文档检索默认使用 APIv3 普通商户路径。
+- 支付资金结算受微信「交易类小程序」担保管控（发货信息录入后才进结算周期，快递 T+10 / 自提·虚拟 T+2）。发货上传自愈与部署纪律见 `docs/支付资金冻结防护.md`；禁用仓库 cloudbaserc 对支付函数裸 `tcb fn deploy --force`（会冲掉 WX_MP_APPSECRET 导致资金冻结）。支付密钥已托管到云数据库 `app_secrets/live`（4 个支付函数冷启动自愈注入，部署冲不掉）；换密钥跑 `node scripts/sync-app-secrets.mjs`。
 - 后台构建: `cd sanmuhe-miniprogram && npm run admin:build`，产物在 `admin-panel/admin/`，部署用 `tcb hosting deploy ../admin-panel/admin / --env-id cloudbase-d2gq023qn50e9d82f`
 
 ## Cloud-First Assets And Data
@@ -40,3 +60,11 @@
 ## DevTools compile
 
 - After mini program UI/code changes, **compile/refresh via `wechat-devtools-cli` yourself** (`cache --clean compile` + `open --project`). Do not habitually ask the user to recompile. Details: `sanmuhe-miniprogram/AGENTS.md` → **Compile yourself**.
+
+## E2E 验证（功能改动必须自测，别让用户反复试）
+
+- 验证小程序功能用 **miniprogram-automator 驱动微信开发者工具**做真实 E2E，不要只靠用户反馈。
+- 前置：`wechat-devtools-cli auto --project sanmuhe-miniprogram --port 9420 --trust-project`（或直接让 automator.launch 自带启动；需先退出已占用端口的 IDE：`wechat-devtools-cli quit` + `pkill -9 -f wechat-web-devtools`）。
+- 脚本：`sanmuhe-miniprogram/node_modules` 装 `miniprogram-automator`；示例 `scripts/e2e-giftbox.js`（连 9420 → reLaunch 商城 → 切礼盒分类 → 进详情选茶 → 断言价格 → 加购）。
+- 注意：`automator.launch({ cliPath: '/home/colin/.local/bin/wechat-devtools-cli', port: 9420 })`；商城首屏只渲染 6 个商品（分页），断言“全部”列表时不要只看首屏；礼盒在「礼盒」分类下验证。
+- 关键结论（2026-08-28 已验）：礼盒分类显示 3 款、自选器存在、红茶+大红袍=¥198、加购成功。

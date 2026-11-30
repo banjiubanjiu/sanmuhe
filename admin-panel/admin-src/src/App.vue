@@ -64,7 +64,7 @@ const PACKAGE_INFO = {
 };
 
 const SAVED_VIEWS_KEY = "hexu-admin-saved-views-v1";
-const SAVED_VIEW_TABS = new Set(["catalog", "orders", "afterSales", "inventory", "reservations", "signups", "customers", "content", "audit", "notifications"]);
+const SAVED_VIEW_TABS = new Set(["catalog", "orders", "afterSales", "inventory", "reservations", "signups", "customers", "recharges", "content", "audit", "notifications"]);
 const ORDER_ALERT_POLL_MS = 5000;
 const ORDER_ALERT_SEEN_LIMIT = 200;
 const ANALYTICS_RANGE_OPTIONS = [
@@ -116,7 +116,8 @@ const navItems = [
   { key: "afterSales", label: "售后管理", icon: BadgeDollarSign },
   { key: "inventory", label: "库存流水", icon: Package },
   { key: "customers", label: "会员管理", icon: UserRound },
-  { key: "catalog", label: "商品管理", icon: Package },
+  { key: "recharges", label: "充值记录", icon: BadgeDollarSign },
+  { key: "catalog", label: "商品中心", icon: Package },
   { key: "content", label: "内容管理", icon: FileText },
   { key: "analytics", label: "数据统计", icon: ChartNoAxesColumnIncreasing },
   { key: "audit", label: "审计日志", icon: FileText },
@@ -127,7 +128,7 @@ const navItems = [
 
 const navGroups = [
   { label: "经营工作台", items: ["dashboard", "orders", "afterSales", "inventory"] },
-  { label: "门店服务", items: ["reservations", "signups", "customers"] },
+  { label: "门店服务", items: ["reservations", "signups", "customers", "recharges"] },
   { label: "内容与增长", items: ["catalog", "content", "analytics"] },
   { label: "系统治理", items: ["audit", "notifications", "system", "settings"] }
 ];
@@ -138,7 +139,7 @@ const navItemMap = navItems.reduce((map, item) => {
 }, {});
 
 const collectionTabs = [
-  { key: "tea_products", label: "茶叶", listTitle: "茶叶列表", entityLabel: "茶叶" },
+  { key: "tea_products", label: "商城商品", listTitle: "商品列表", entityLabel: "普通商品" },
   { key: "drinks", label: "堂饮茶单", listTitle: "档位下茶品", entityLabel: "茶品" },
   { key: "events", label: "活动", listTitle: "活动列表", entityLabel: "活动" }
 ];
@@ -152,7 +153,7 @@ const quickActions = [
   { tab: "reservations", label: "茶室预约", icon: CalendarCheck },
   { tab: "signups", label: "活动报名", icon: TicketPercent },
   { tab: "orders", label: "订单管理", icon: ClipboardList },
-  { tab: "catalog", label: "商品资料", icon: Package },
+  { tab: "catalog", label: "商品中心", icon: Package },
   { tab: "content", label: "运营内容", icon: PenLine },
   { tab: "customers", label: "会员管理", icon: Users }
 ];
@@ -170,7 +171,8 @@ const pageTitles = {
   afterSales: ["售后管理", ""],
   inventory: ["库存流水", ""],
   customers: ["会员管理", ""],
-  catalog: ["商品管理", ""],
+  recharges: ["充值记录", "会员储值流水（含微信支付与发货状态）"],
+  catalog: ["商品中心", "普通商品、固定礼盒与自选礼盒统一管理"],
   content: ["内容管理", ""],
   analytics: ["数据统计", ""],
   audit: ["审计日志", ""],
@@ -188,7 +190,7 @@ const moduleProfiles = {
   afterSales: { group: "经营", subject: "售后", countLabel: "笔", note: "" },
   inventory: { group: "经营", subject: "库存", countLabel: "条", note: "" },
   customers: { group: "门店", subject: "会员", countLabel: "位", note: "" },
-  catalog: { group: "商品", subject: "资料", countLabel: "条", note: "" },
+  catalog: { group: "商品", subject: "商品", countLabel: "款", note: "" },
   content: { group: "内容", subject: "内容", countLabel: "条", note: "" },
   analytics: { group: "数据", subject: "统计", countLabel: "项", note: "" },
   audit: { group: "系统", subject: "审计", countLabel: "条", note: "" },
@@ -204,7 +206,7 @@ const riskPolicyByTab = {
   reservations: "取消预约需记录业务原因",
   signups: "取消报名需记录业务原因",
   customers: "导出/删除会员个人数据需原因",
-  catalog: "价格库存状态变更需原因",
+  catalog: "商品价格、库存与上架状态变更需原因",
   content: "内容停用会影响小程序展示",
   audit: "导出审计记录需操作原因",
   notifications: "测试通知会写入投递日志",
@@ -230,6 +232,7 @@ const state = reactive({
     reservation: false,
     signup: false,
     customer: false,
+    recharge: false,
     content: false,
     audit: false,
     notification: false
@@ -274,6 +277,10 @@ const state = reactive({
   },
   signups: [],
   customers: [],
+  recharges: [],
+  rechargeSummary: null,
+  giftBoxPlans: [],
+  giftBoxEditorOpen: false,
   customerSummary: { totalMembers: 0, totalBalance: 0, monthRecharge: 0, matchedMembers: 0 },
   contentItems: [],
   analytics: null,
@@ -284,6 +291,8 @@ const state = reactive({
   wxShippingStatus: null,
   /** 桌码列表（listTableQrs） */
   tableQrs: [],
+  /** 朋友分享码（getShareQr） */
+  shareQr: null,
   /** 会员储值档位（membership_plans，后台可维护） */
   rechargePlans: [],
   rechargePlanEditing: false,
@@ -296,6 +305,7 @@ const state = reactive({
     reservations: createPageState(),
     signups: createPageState(),
     customers: createPageState(),
+    recharges: createPageState(),
     audit: createPageState(),
     notifications: createPageState()
   },
@@ -308,6 +318,7 @@ const state = reactive({
   selectedReservationId: "",
   selectedSignupId: "",
   selectedCustomerId: "",
+  selectedRechargeId: "",
   selectedContentKey: "",
   reservationCalendarDate: new Date().toISOString().slice(0, 10),
   reservationWeekStart: (() => {
@@ -331,6 +342,7 @@ const filters = reactive({
   catalogShelf: "",
   catalogCategory: "",
   catalogFlag: "",
+  catalogProductType: "",
   orderBizType: "",
   /** todo=店员待办队列（默认）；all=可查全部/单状态 */
   orderQueue: "todo",
@@ -344,6 +356,8 @@ const filters = reactive({
   signupStatus: "",
   signupKeyword: "",
   customerKeyword: "",
+  rechargeStatus: "",
+  rechargeKeyword: "",
   auditKeyword: "",
   notificationKeyword: ""
 });
@@ -385,6 +399,158 @@ function orderQueueHint() {
 }
 
 const loginForm = reactive({ username: "", password: "" });
+
+const emptyGiftBoxForm = () => ({
+  id: "",
+  name: "",
+  description: "",
+  image: "",
+  category: "礼盒",
+  priceMode: "per_brew",
+  boxFeeYuan: "18",
+  selectionMode: "double",
+  minTypes: 2,
+  maxTypes: 2,
+  brewsPerType: 6,
+  allowDuplicate: true,
+  note: "",
+  stock: 100,
+  visible: true,
+  sort: 10,
+  pool: []
+});
+
+const giftBoxForm = reactive(emptyGiftBoxForm());
+
+async function fetchGiftBoxPlans() {
+  const result = await callFunction("manageOperations", { action: "listGiftBoxPlans" });
+  state.giftBoxPlans = result.plans || [];
+}
+
+async function loadGiftBoxPlans() {
+  await withLoading("读取礼盒", fetchGiftBoxPlans);
+}
+
+function openGiftBoxEditor(plan) {
+  state.catalogDrawerOpen = false;
+  if (plan) {
+    const selection = plan.selection || {};
+    Object.assign(giftBoxForm, {
+      id: plan.id || "",
+      name: plan.name || "",
+      description: plan.description || "",
+      image: plan.image || (plan.images && plan.images[0]) || "",
+      category: plan.category || "礼盒",
+      priceMode: plan.priceMode || "per_brew",
+      boxFeeYuan: plan.boxFeeFen ? String(plan.boxFeeFen / 100) : "0",
+      selectionMode: selection.mode || "double",
+      minTypes: Number(selection.minTypes) || (selection.mode === "double" ? 2 : 1),
+      maxTypes: Number(selection.maxTypes) || (selection.mode === "double" ? 2 : 1),
+      brewsPerType: Number(selection.brewsPerType) || 6,
+      allowDuplicate: selection.allowDuplicate === true,
+      note: selection.note || "",
+      stock: Number(plan.stock) || 0,
+      visible: plan.visible !== false,
+      sort: Number(plan.sort) || 10,
+      pool: (plan.pool || []).map((t) => ({
+        teaId: t.teaId || "",
+        name: t.name || "",
+        priceYuan: t.priceFen ? String(t.priceFen / 100) : ""
+      }))
+    });
+  } else {
+    Object.assign(giftBoxForm, emptyGiftBoxForm());
+  }
+  state.giftBoxEditorOpen = true;
+}
+
+function closeGiftBoxEditor() {
+  state.giftBoxEditorOpen = false;
+}
+
+function addGiftPoolRow() {
+  giftBoxForm.pool.push({ teaId: "", name: "", priceYuan: "" });
+}
+
+function removeGiftPoolRow(index) {
+  giftBoxForm.pool.splice(index, 1);
+}
+
+function giftBoxSelectionLabel(plan) {
+  const s = plan.selection || {};
+  if (s.mode === "double") {
+    return `选 ${s.minTypes || 2} 款 × 各 ${s.brewsPerType || 6} 泡`;
+  }
+  return `选 1 款 × ${s.brewsPerType || 6} 泡`;
+}
+
+function giftBoxPriceModeLabel(plan) {
+  return plan.priceMode === "whole_box" ? "整盒价" : `按泡计价${plan.boxFeeFen ? ` +包装¥${(plan.boxFeeFen / 100).toFixed(0)}` : ""}`;
+}
+
+async function saveGiftBoxPlanForm() {
+  const name = giftBoxForm.name.trim();
+  if (!name) {
+    showToast("请填写礼盒名称");
+    return;
+  }
+  const generatedTeaIdPrefix = `gift-tea-${Date.now().toString(36)}`;
+  const pool = giftBoxForm.pool.map((t, index) => ({
+    teaId: String(t.teaId || `${generatedTeaIdPrefix}-${index + 1}`).trim(),
+    name: String(t.name || "").trim(),
+    priceFen: Math.round((Number(t.priceYuan) || 0) * 100)
+  }));
+  if (!pool.length || pool.some((t) => !t.name || t.priceFen <= 0)) {
+    showToast("茶池至少一款，且每款需有名称与价格");
+    return;
+  }
+  await withLoading("保存礼盒", async () => {
+    await callFunction("manageOperations", {
+      action: "saveGiftBoxPlan",
+      data: {
+        id: giftBoxForm.id,
+        name,
+        description: giftBoxForm.description,
+        images: [giftBoxForm.image].filter(Boolean),
+        image: giftBoxForm.image,
+        category: giftBoxForm.category || "礼盒",
+        priceMode: giftBoxForm.priceMode,
+        boxFeeFen: Math.round((Number(giftBoxForm.boxFeeYuan) || 0) * 100),
+        selection: {
+          mode: giftBoxForm.selectionMode,
+          minTypes: Math.max(1, Number(giftBoxForm.minTypes) || 1),
+          maxTypes: Math.max(1, Number(giftBoxForm.maxTypes) || 1),
+          brewsPerType: Math.max(1, Number(giftBoxForm.brewsPerType) || 1),
+          allowDuplicate: giftBoxForm.allowDuplicate,
+          note: giftBoxForm.note
+        },
+        stock: Math.max(0, Number(giftBoxForm.stock) || 0),
+        visible: giftBoxForm.visible,
+        sort: Math.max(0, Number(giftBoxForm.sort) || 0),
+        pool
+      }
+    });
+    showToast("礼盒已保存");
+    state.giftBoxEditorOpen = false;
+    await loadGiftBoxPlans();
+  });
+}
+
+async function removeGiftBoxPlanItem(plan) {
+  const reason = await promptActionReason(`删除礼盒「${plan.name}」`);
+  if (!reason) {
+    return;
+  }
+  await withLoading("删除礼盒", async () => {
+    await callFunction("manageOperations", {
+      action: "removeGiftBoxPlan",
+      id: plan.id,
+      reason
+    });
+    showToast("礼盒已删除");
+    await loadGiftBoxPlans();
+  });
+}
 const uploadState = reactive({ catalog: "", content: "", category: "", room: "" });
 const orderForm = reactive({
   trackingCompany: "SF",
@@ -457,6 +623,7 @@ const actionDialog = reactive({
   choices: [],
   amount: "",
   amountLabel: "退款金额（元）",
+  direction: "debit",
   showAmountWhen: "",
   maxAmount: 0,
   inputLabel: "",
@@ -509,6 +676,8 @@ const emptyCatalog = () => ({
   name: "",
   title: "",
   category: "",
+  /** simple | fixed_giftbox；自选礼盒单独来自 gift_box_plans */
+  productType: "simple",
   price: 0,
   unit: "",
   stock: 0,
@@ -524,6 +693,8 @@ const emptyCatalog = () => ({
   shelfStatus: "on",
   image: "",
   thumb: "",
+  /** 多图：数组，第一张即主图（image/thumb 与其同步） */
+  images: [],
   notes: "",
   taste: "",
   summary: "",
@@ -573,6 +744,33 @@ const CATALOG_FLAG_OPTIONS = [
   { value: "low_stock", label: "低库存" },
   { value: "no_image", label: "缺图片" }
 ];
+
+const CATALOG_PRODUCT_TYPE_OPTIONS = [
+  { value: "", label: "全部类型" },
+  { value: "simple", label: "普通商品" },
+  { value: "fixed_giftbox", label: "固定礼盒" },
+  { value: "configurable_giftbox", label: "自选礼盒" }
+];
+
+function isGiftBoxCatalogRow(item) {
+  return item?.__catalogSource === "giftbox";
+}
+
+function catalogProductType(item) {
+  if (isGiftBoxCatalogRow(item)) return "configurable_giftbox";
+  if (item?.productType === "fixed_giftbox") return "fixed_giftbox";
+  if (item?.productType === "simple") return "simple";
+  // 兼容旧数据：历史上没有 productType，礼盒仅通过 category 标记。
+  return String(item?.category || "").trim() === "礼盒" ? "fixed_giftbox" : "simple";
+}
+
+function catalogProductTypeLabel(item) {
+  return CATALOG_PRODUCT_TYPE_OPTIONS.find((option) => option.value === catalogProductType(item))?.label || "普通商品";
+}
+
+function catalogRowKey(item) {
+  return `${isGiftBoxCatalogRow(item) ? "giftbox" : "product"}:${item?.id || item?._id || "unknown"}`;
+}
 
 /** 下拉中的「自定义」哨兵值，不落库 */
 const SELECT_CUSTOM_VALUE = "__custom__";
@@ -661,6 +859,7 @@ const selectedAuditLog = computed(() => state.auditLogs.find((item) => item._id 
 const selectedReservation = computed(() => state.reservations.find((item) => item._id === state.selectedReservationId) || null);
 const selectedSignup = computed(() => state.signups.find((item) => item._id === state.selectedSignupId) || null);
 const selectedCustomer = computed(() => state.customers.find((item) => item.id === state.selectedCustomerId) || null);
+const selectedRecharge = computed(() => state.recharges.find((item) => item._id === state.selectedRechargeId) || null);
 const selectedCustomerSignal = computed(() => customerSignal(selectedCustomer.value));
 
 function openDrawer(key) {
@@ -701,6 +900,23 @@ function selectCustomer(customer) {
   openDrawer("customer");
 }
 
+function selectRecharge(row) {
+  state.selectedRechargeId = row?._id || "";
+  openDrawer("recharge");
+}
+
+function rechargeMemberLabel(row) {
+  if (row.memberName) {
+    return row.memberPhone ? `${row.memberName}（${maskPhone(row.memberPhone)}）` : row.memberName;
+  }
+  return maskOpenid(row._openid) || "访客";
+}
+
+function rechargeAmountYuan(row) {
+  const fen = Number(row?.payAmountFen ?? row?.principalFen ?? 0) || 0;
+  return fen / 100;
+}
+
 function selectAuditLog(log) {
   state.selectedAuditLogId = log?._id || "";
   openDrawer("audit");
@@ -716,7 +932,10 @@ const activeCollectionTab = computed(() => {
   return collectionTabs.find((item) => item.key === state.collection) || collectionTabs[0];
 });
 const catalogListTitle = computed(() => activeCollectionTab.value?.listTitle || "资料列表");
-const catalogEntityLabel = computed(() => activeCollectionTab.value?.entityLabel || "资料");
+const catalogEntityLabel = computed(() => {
+  if (isTeaProductsCollection() && forms.catalog.productType === "fixed_giftbox") return "固定礼盒";
+  return activeCollectionTab.value?.entityLabel || "资料";
+});
 const accessBlocked = computed(() => !!state.adminProfileError);
 const accessBlockTitle = computed(() => "无法验证管理员身份");
 const accessBlockHint = computed(() => `${state.adminProfileError || "管理员身份验证失败"}。后台不会继续读取经营数据，请退出后重新登录或检查管理员白名单。`);
@@ -1091,6 +1310,10 @@ const activeFilterLabels = computed(() => {
     add("关键词", filters.signupKeyword);
   }
   if (state.activeTab === "customers") add("关键词", filters.customerKeyword);
+  if (state.activeTab === "recharges") {
+    if (filters.rechargeStatus) add("状态", filters.rechargeStatus);
+    add("关键词", filters.rechargeKeyword);
+  }
   if (state.activeTab === "audit") add("关键词", filters.auditKeyword);
   if (state.activeTab === "notifications") add("关键词", filters.notificationKeyword);
   return items;
@@ -1112,6 +1335,7 @@ const hasClearableFilters = computed(() => {
   if (state.activeTab === "reservations") return !!(filters.reservationStatus || filters.reservationKeyword.trim());
   if (state.activeTab === "signups") return !!(filters.signupStatus || filters.signupKeyword.trim());
   if (state.activeTab === "customers") return !!filters.customerKeyword.trim();
+  if (state.activeTab === "recharges") return !!(filters.rechargeStatus || filters.rechargeKeyword.trim());
   if (state.activeTab === "audit") return !!filters.auditKeyword.trim();
   if (state.activeTab === "notifications") return !!filters.notificationKeyword.trim();
   return false;
@@ -1437,6 +1661,13 @@ const managedCategoriesWithCount = computed(() =>
     const name = String(cat.name || "").trim();
     let rows = state.catalogItems || [];
     if (isDrinksCollection()) rows = rows.filter(isDrinkTeaRow);
+    if (isTeaProductsCollection()) {
+      rows = rows.concat(
+        (state.giftBoxPlans || [])
+          .filter((plan) => plan.removed !== true)
+          .map((plan) => Object.assign({}, plan, { __catalogSource: "giftbox" }))
+      );
+    }
     const productCount = rows.filter(
       (item) => !isCatalogRemoved(item) && String(item.category || "").trim() === name
     ).length;
@@ -1468,6 +1699,12 @@ const catalogCategoryOptions = computed(() => {
     const cat = String(item?.category || "").trim();
     if (cat) set.add(cat);
   });
+  if (isTeaProductsCollection()) {
+    (state.giftBoxPlans || []).filter((plan) => plan.removed !== true).forEach((plan) => {
+      const cat = String(plan?.category || "").trim();
+      if (cat) set.add(cat);
+    });
+  }
   return Array.from(set);
 });
 
@@ -1618,13 +1855,29 @@ function onCatalogDateIsoChange() {
 
 const filteredCatalog = computed(() => {
   let rows = state.catalogItems || [];
+  // 商城商品统一目录：普通/固定礼盒来自 tea_products，自选礼盒来自 gift_box_plans。
+  if (isTeaProductsCollection()) {
+    rows = rows
+      .map((item) => Object.assign({}, item, { __catalogSource: "product" }))
+      .concat(
+        (state.giftBoxPlans || [])
+          .filter((plan) => plan.removed !== true)
+          .map((plan) => Object.assign({}, plan, { __catalogSource: "giftbox" }))
+      );
+  }
   // 堂饮：列表只展示「档位下的茶品」，不展示旧档位文档 / 测试 SKU
   if (isDrinksCollection()) {
     rows = rows.filter(isDrinkTeaRow);
   }
   const keyword = filters.catalog.trim().toLowerCase();
   if (keyword) {
-    rows = rows.filter((item) => textOf(item, ["id", "name", "title", "category", "groupName", "status"]).includes(keyword));
+    rows = rows.filter((item) => {
+      const baseText = textOf(item, ["id", "name", "title", "category", "groupName", "status"]);
+      return baseText.includes(keyword) || catalogProductTypeLabel(item).toLowerCase().includes(keyword);
+    });
+  }
+  if (isTeaProductsCollection() && filters.catalogProductType) {
+    rows = rows.filter((item) => catalogProductType(item) === filters.catalogProductType);
   }
   if (filters.catalogShelf === "on") {
     rows = rows.filter((item) => !isCatalogOffShelf(item) && !isCatalogRemoved(item));
@@ -1645,6 +1898,17 @@ const filteredCatalog = computed(() => {
   } else if (filters.catalogFlag === "no_image") {
     rows = rows.filter((item) => !item.image && !item.thumb);
   }
+  // 商城：按业务排序，排序相同时普通商品在前、自选礼盒在后。
+  if (isTeaProductsCollection()) {
+    rows = rows.slice().sort((a, b) => {
+      const sortDiff = (Number(a.sort) || 9999) - (Number(b.sort) || 9999);
+      if (sortDiff) return sortDiff;
+      const typeRank = { simple: 0, fixed_giftbox: 1, configurable_giftbox: 2 };
+      const typeDiff = (typeRank[catalogProductType(a)] ?? 9) - (typeRank[catalogProductType(b)] ?? 9);
+      if (typeDiff) return typeDiff;
+      return String(a.name || "").localeCompare(String(b.name || ""), "zh-CN");
+    });
+  }
   // 堂饮：按档位 sort + 茶品 sort 排，方便对照点单左侧
   if (isDrinksCollection()) {
     const tierSort = new Map(
@@ -1663,8 +1927,10 @@ const filteredCatalog = computed(() => {
   return rows;
 });
 
+const batchSelectableCatalogRows = computed(() => filteredCatalog.value.filter((item) => !isGiftBoxCatalogRow(item)));
+
 const allFilteredCatalogSelected = computed(() => {
-  const rows = filteredCatalog.value;
+  const rows = batchSelectableCatalogRows.value;
   if (!rows.length) return false;
   return rows.every((item) => state.selectedCatalogIds.includes(item.id));
 });
@@ -1913,6 +2179,22 @@ function orderFulfillmentLabel(order = {}) {
   return "—";
 }
 
+/** 订单行项目：礼盒自选明细（同款合并泡数） */
+function orderItemGiftDetail(item = {}) {
+  const options = item.options || {};
+  if (item.type !== "giftbox" || !Array.isArray(options.giftSelection)) {
+    return "";
+  }
+  const brewMap = {};
+  options.giftSelection.forEach((sel) => {
+    const count = Math.max(1, Number(sel.count) || 1);
+    const brews = Math.max(1, Number(sel.brews) || 1);
+    brewMap[sel.name] = (brewMap[sel.name] || 0) + brews * count;
+  });
+  const parts = Object.keys(brewMap).map((name) => `${name} ${brewMap[name]}泡`);
+  return parts.length ? `自选：${parts.join("、")}` : "";
+}
+
 function isPhone(value) {
   const text = String(value || "").trim();
   return !text || /^1\d{10}$/.test(text) || /^[\d\s\-+()]{6,24}$/.test(text);
@@ -2033,6 +2315,7 @@ function openActionDialog(options) {
     choice: choices[0]?.value || options.defaultChoice || "",
     choices,
     amount: options.defaultAmount != null ? String(options.defaultAmount) : "",
+    direction: options.direction || "debit",
     amountLabel: options.amountLabel || "退款金额（元）",
     showAmountWhen: options.showAmountWhen || "partial",
     maxAmount: Number(options.maxAmount) || 0,
@@ -2107,6 +2390,20 @@ function submitActionDialog() {
     closeActionDialog({ choice: actionDialog.choice, reason, amount });
     return;
   }
+  if (actionDialog.mode === "balance_adjust") {
+    const amount = Number(actionDialog.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      actionDialog.error = "请填写有效的调整金额";
+      return;
+    }
+    const reason = actionDialog.reason.trim();
+    if (!reason) {
+      actionDialog.error = "请填写操作原因（如：礼盒 398 元，非目录商品）";
+      return;
+    }
+    closeActionDialog({ direction: actionDialog.direction, amount, reason });
+    return;
+  }
   closeActionDialog(true);
 }
 
@@ -2115,7 +2412,7 @@ function cancelActionDialog() {
     closeActionDialog("");
     return;
   }
-  if (actionDialog.mode === "choice_reason") {
+  if (actionDialog.mode === "choice_reason" || actionDialog.mode === "balance_adjust") {
     closeActionDialog(null);
     return;
   }
@@ -2356,12 +2653,12 @@ const catalogTableCols = computed(() => {
       stockMode: "quota"
     };
   }
-  // 默认茶叶
+  // 商城商品（普通商品、固定礼盒、自选礼盒共用）
   return {
-    name: "茶叶",
+    name: "商品",
     category: "分类",
     price: "价格",
-    meta: "规格",
+    meta: "规格/配置",
     stock: "库存",
     stockMode: "stock"
   };
@@ -2394,8 +2691,21 @@ function displayCatalogCategory(item) {
   return item.category || "-";
 }
 
+function giftBoxCatalogPrice(item) {
+  const prices = (item?.pool || []).map((tea) => Math.max(0, Number(tea.priceFen) || 0)).filter((price) => price > 0);
+  if (!prices.length) return "-";
+  const minPriceFen = Math.min(...prices);
+  if (item.priceMode === "whole_box") return `¥${money(minPriceFen / 100)} 起`;
+  const selection = item.selection || {};
+  const minTypes = Math.max(1, Number(selection.minTypes) || 1);
+  const brewsPerType = Math.max(1, Number(selection.brewsPerType) || 1);
+  const totalFen = minPriceFen * minTypes * brewsPerType + Math.max(0, Number(item.boxFeeFen) || 0);
+  return `¥${money(totalFen / 100)} 起`;
+}
+
 function displayCatalogPrice(item) {
   if (!item) return "-";
+  if (isGiftBoxCatalogRow(item)) return giftBoxCatalogPrice(item);
   if (isDrinksCollection()) {
     // 茶品有独立价则显示独立价；否则显示档位价
     const own = Number(item.price) || 0;
@@ -2414,6 +2724,9 @@ function displayCatalogPrice(item) {
 
 function displayCatalogMeta(item) {
   if (!item) return "-";
+  if (isGiftBoxCatalogRow(item)) {
+    return `${giftBoxSelectionLabel(item)} · 茶池 ${(item.pool || []).length} 款`;
+  }
   if (isDrinksCollection()) {
     return [item.groupName, item.subtitle].filter(Boolean).join(" · ") || "-";
   }
@@ -2422,6 +2735,36 @@ function displayCatalogMeta(item) {
   }
   if (Array.isArray(item.specs) && item.specs.length) return `${item.specs.length} 个`;
   return item.unit || "-";
+}
+
+function editProductCenterRow(item) {
+  if (isGiftBoxCatalogRow(item)) {
+    openGiftBoxEditor(item);
+    return;
+  }
+  editCatalog(item);
+}
+
+function isProductCenterRowSelected(item) {
+  if (isGiftBoxCatalogRow(item)) return state.giftBoxEditorOpen && giftBoxForm.id === item.id;
+  return state.catalogDrawerOpen && state.selectedCatalogId === item.id;
+}
+
+function productCenterStatusLabel(item) {
+  if (isGiftBoxCatalogRow(item)) {
+    if (item.removed === true) return "已删除";
+    return item.visible === false ? "已下架" : "上架";
+  }
+  return catalogStatusLabel(item);
+}
+
+function productCenterStatusTone(item) {
+  if (isGiftBoxCatalogRow(item)) return item.removed === true || item.visible === false ? "neutral" : "good";
+  return isCatalogRemoved(item) || isCatalogOffShelf(item) || deriveCatalogShelfStatus(item) === "draft" ? "neutral" : "good";
+}
+
+function removeProductCenterRow(item) {
+  return isGiftBoxCatalogRow(item) ? removeGiftBoxPlanItem(item) : removeCatalog(item);
 }
 
 function catalogComparableValue(field, item = {}) {
@@ -2455,7 +2798,7 @@ function toggleSelectAllFilteredCatalog(checked) {
     state.selectedCatalogIds = [];
     return;
   }
-  state.selectedCatalogIds = filteredCatalog.value.map((item) => item.id).filter(Boolean);
+  state.selectedCatalogIds = batchSelectableCatalogRows.value.map((item) => item.id).filter(Boolean);
 }
 
 function clearCatalogSelection() {
@@ -2692,7 +3035,9 @@ function sanitizeFileName(name) {
   return String(name || "image").replace(/[^\w.-]/g, "_");
 }
 
-const IMAGE_UPLOAD_TARGET_BYTES = 420 * 1024;
+const IMAGE_UPLOAD_TARGET_BYTES = 250 * 1024;
+/** 压不下来的大图（截图等）二次兜底：直接按质量阶梯缩到目标内 */
+const IMAGE_UPLOAD_FALLBACK_EDGES = [900, 750, 600];
 const IMAGE_UPLOAD_QUALITY_STEPS = [0.82, 0.74, 0.66, 0.58];
 
 function formatUploadSize(bytes) {
@@ -2732,9 +3077,6 @@ async function optimizeUploadImage(file, target) {
   if (!type.startsWith("image/") || type === "image/gif" || type === "image/svg+xml") {
     return file;
   }
-  if (file.size <= IMAGE_UPLOAD_TARGET_BYTES) {
-    return file;
-  }
 
   const image = await loadUploadImage(file);
   const sourceWidth = image.naturalWidth || image.width;
@@ -2743,7 +3085,11 @@ async function optimizeUploadImage(file, target) {
     throw new Error("无法读取图片尺寸，请更换图片后重试");
   }
 
-  const maxEdge = target === "content" ? 1600 : 1200;
+  const maxEdge = target === "content" ? 1200 : 900;
+  // 文件体积小不代表解码成本低；尺寸超标时仍要缩小像素边长。
+  if (file.size <= IMAGE_UPLOAD_TARGET_BYTES && Math.max(sourceWidth, sourceHeight) <= maxEdge) {
+    return file;
+  }
   const initialScale = Math.min(1, maxEdge / Math.max(sourceWidth, sourceHeight));
   let bestBlob = null;
 
@@ -2761,6 +3107,25 @@ async function optimizeUploadImage(file, target) {
     context.drawImage(image, 0, 0, width, height);
     bestBlob = await canvasToJpegBlob(canvas, IMAGE_UPLOAD_QUALITY_STEPS[index]);
     if (bestBlob.size <= IMAGE_UPLOAD_TARGET_BYTES) break;
+  }
+
+  // 截图类内容复杂：按质量阶梯仍超限时，缩小尺寸兜底（保证上传的图 < 目标体积）
+  if (bestBlob && bestBlob.size > IMAGE_UPLOAD_TARGET_BYTES) {
+    for (const edge of IMAGE_UPLOAD_FALLBACK_EDGES) {
+      const scale = Math.min(1, edge / Math.max(sourceWidth, sourceHeight));
+      const width = Math.max(1, Math.round(sourceWidth * scale));
+      const height = Math.max(1, Math.round(sourceHeight * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext("2d");
+      if (!context) break;
+      context.fillStyle = "#ffffff";
+      context.fillRect(0, 0, width, height);
+      context.drawImage(image, 0, 0, width, height);
+      bestBlob = await canvasToJpegBlob(canvas, 0.72);
+      if (bestBlob.size <= IMAGE_UPLOAD_TARGET_BYTES) break;
+    }
   }
 
   if (!bestBlob || bestBlob.size >= file.size) {
@@ -2794,8 +3159,12 @@ async function uploadFormImage(target, event) {
     const fileId = result.fileID || result.fileId || "";
     if (!fileId) throw new Error("上传成功但未返回文件 ID");
     if (target === "catalog") {
-      forms.catalog.image = fileId;
-      forms.catalog.thumb = fileId;
+      // 多图：追加到 images 数组，第一张保持为主图/缩略图
+      const list = Array.isArray(forms.catalog.images) ? forms.catalog.images.slice() : [];
+      if (!list.includes(fileId)) list.push(fileId);
+      forms.catalog.images = list;
+      forms.catalog.image = list[0] || "";
+      forms.catalog.thumb = list[0] || "";
     }
     if (target === "content") forms.content.image = fileId;
     if (target === "category") categoryForm.image = fileId;
@@ -2821,6 +3190,34 @@ async function uploadFormImage(target, event) {
 const catalogImageInput = ref(null);
 const catalogImageDragOver = ref(false);
 const catalogImagePreview = computed(() => displayImage(forms.catalog.image));
+const catalogImages = computed(() => {
+  const list = Array.isArray(forms.catalog.images) ? forms.catalog.images : [];
+  return list.length ? list : (forms.catalog.image ? [forms.catalog.image] : []);
+});
+
+function removeCatalogImage(index) {
+  const list = Array.isArray(forms.catalog.images) ? forms.catalog.images.slice() : [];
+  if (index < 0 || index >= list.length) return;
+  list.splice(index, 1);
+  forms.catalog.images = list;
+  forms.catalog.image = list[0] || "";
+  forms.catalog.thumb = list[0] || "";
+}
+
+function moveCatalogImage(index, dir) {
+  const list = Array.isArray(forms.catalog.images) ? forms.catalog.images.slice() : [];
+  const target = index + dir;
+  if (index < 0 || index >= list.length || target < 0 || target >= list.length) return;
+  const [item] = list.splice(index, 1);
+  list.splice(target, 0, item);
+  forms.catalog.images = list;
+  forms.catalog.image = list[0] || "";
+  forms.catalog.thumb = list[0] || "";
+}
+
+function catalogImageUrl(fileId) {
+  return displayImage(fileId);
+}
 
 function triggerCatalogImagePick() {
   catalogImageInput.value?.click();
@@ -3317,11 +3714,12 @@ async function switchTab(tab) {
   }
   state.activeTab = tab;
   closeNav();
-  // 离开商品管理时清空列表态，避免切回瞬间残留旧集合数据
+  // 离开商品中心时清空列表态，避免切回瞬间残留旧集合数据
   if (tab !== "catalog") {
     state.catalogItems = [];
     state.selectedCatalogId = "";
     state.selectedCatalogIds = [];
+    state.giftBoxEditorOpen = false;
   }
   await loadActiveTab();
 }
@@ -3355,6 +3753,7 @@ async function loadActiveTab(forceRefresh = false) {
     reservations: loadReservations,
     signups: loadSignups,
     customers: loadCustomers,
+    recharges: loadRecharges,
     content: loadContent,
     analytics: loadAnalytics,
     audit: loadAuditLogs,
@@ -3525,8 +3924,11 @@ async function toggleManagedCategory(item) {
 
 async function removeManagedCategory(item) {
   if (!item || !item.id) return;
-  const used = (state.catalogItems || []).some(
-    (row) => String(row.category || "").trim() === String(item.name || "").trim()
+  const categoryRows = isTeaProductsCollection()
+    ? (state.catalogItems || []).concat(state.giftBoxPlans || [])
+    : (state.catalogItems || []);
+  const used = categoryRows.some(
+    (row) => row.removed !== true && String(row.category || "").trim() === String(item.name || "").trim()
   );
   if (used) {
     showToast(`「${item.name}」下仍有商品，请先改商品类别后再删除`);
@@ -3634,6 +4036,13 @@ async function loadCatalog(options = {}) {
       supportsProductShelf() ? loadProductCategories() : Promise.resolve()
     ]);
     state.catalogItems = result.items || [];
+    // 礼盒是统一目录的增强数据源；失败时普通商品仍须立即可管理。
+    if (isTeaProductsCollection(collection)) {
+      fetchGiftBoxPlans().catch((error) => {
+        state.giftBoxPlans = [];
+        showToast(error.message || "自选礼盒加载失败，普通商品已正常显示");
+      });
+    }
     catalogCache[collection] = { items: state.catalogItems, at: Date.now() };
     // 抽屉打开时：同步表单到最新数据；关闭时只维护列表高亮，不强行打开编辑
     const preferredId = state.selectedCatalogId || forms.catalog.id;
@@ -3655,14 +4064,16 @@ async function loadCatalog(options = {}) {
 }
 
 function selectCollection(key) {
-  // 商品管理只切茶叶/堂饮/活动；茶室已并入设置管理
+  // 商品中心切商城商品/堂饮/活动；茶室已并入设置管理
   state.collection = key;
   state.selectedCatalogId = "";
   state.catalogDrawerOpen = false;
+  state.giftBoxEditorOpen = false;
   state.selectedCatalogIds = [];
   filters.catalogShelf = "";
   filters.catalogCategory = "";
   filters.catalogFlag = "";
+  filters.catalogProductType = "";
   loadCatalog();
 }
 
@@ -3671,7 +4082,15 @@ function closeCatalogDrawer() {
   closeYearPicker();
 }
 
+function resetFixedGiftBox() {
+  resetCatalog();
+  forms.catalog.productType = "fixed_giftbox";
+  forms.catalog.category = "礼盒";
+  syncCatalogCategoryChoice();
+}
+
 function resetCatalog() {
+  state.giftBoxEditorOpen = false;
   const nextId = isDrinksCollection()
     ? `drink-item-${Date.now()}`
     : `${state.collection}-${Date.now()}`;
@@ -3709,6 +4128,7 @@ function resetCatalog() {
 }
 
 function editCatalog(item) {
+  state.giftBoxEditorOpen = false;
   if (!item) {
     resetCatalog();
     return;
@@ -3717,6 +4137,7 @@ function editCatalog(item) {
   state.catalogDrawerOpen = true;
   const specs = normalizeCatalogSpecs(item.specs);
   Object.assign(forms.catalog, emptyCatalog(), item, {
+    productType: isTeaProductsCollection() ? catalogProductType(item) : "simple",
     specs: isTeaProductsCollection()
       ? (specs.length
         ? specs
@@ -3731,7 +4152,10 @@ function editCatalog(item) {
     categoryId: item.categoryId || "",
     groupName: item.groupName || "",
     subtitle: item.subtitle || "",
-    shelfStatus: deriveCatalogShelfStatus(item)
+    shelfStatus: deriveCatalogShelfStatus(item),
+    images: Array.isArray(item.images) && item.images.length
+      ? item.images.slice()
+      : (item.image ? [item.image] : [])
   });
   if (forms.catalog.image && !forms.catalog.thumb) {
     forms.catalog.thumb = forms.catalog.image;
@@ -3763,6 +4187,9 @@ async function saveCatalog() {
       applyCatalogShelfStatus(forms.catalog.shelfStatus || "on");
     }
     if (isTeaProductsCollection()) {
+      if (!["simple", "fixed_giftbox"].includes(forms.catalog.productType)) {
+        throw new Error("商品类型不正确");
+      }
       const specs = normalizeCatalogSpecs(forms.catalog.specs);
       if (!specs.length) throw new Error("请至少填写 1 个销售规格");
       for (const spec of specs) {
@@ -3789,8 +4216,13 @@ async function saveCatalog() {
       forms.catalog.stock = 0;
       delete forms.catalog.teaGroups;
     }
-    // 有主图时缩略图可自动沿用
-    if (forms.catalog.image && !String(forms.catalog.thumb || "").trim()) {
+    // 多图归一：第一张作为主图/缩略图（列表与旧页面继续读 image/thumb）
+    if (Array.isArray(forms.catalog.images) && forms.catalog.images.length) {
+      forms.catalog.image = forms.catalog.images[0];
+      forms.catalog.thumb = forms.catalog.images[0];
+    }
+    // 商品表单只有一个主图入口，保存时始终同步缩略图，避免商城列表继续使用旧图。
+    if (forms.catalog.image) {
       forms.catalog.thumb = forms.catalog.image;
     }
     if (!String(forms.catalog.image || "").trim()) {
@@ -3816,6 +4248,7 @@ async function saveCatalog() {
   const action = existing ? "update" : "create";
   const payload = { ...forms.catalog };
   delete payload.shelfStatus;
+  if (!isTeaProductsCollection()) delete payload.productType;
   if (isTeaProductsCollection()) {
     payload.specs = normalizeCatalogSpecs(payload.specs);
     delete payload.teaGroups;
@@ -4337,6 +4770,51 @@ async function loadCustomers() {
   });
 }
 
+async function loadRecharges() {
+  await withLoading("读取充值记录", async () => {
+    const result = await callFunction("manageOperations", {
+      action: "listRecharges",
+      status: filters.rechargeStatus,
+      keyword: filters.rechargeKeyword,
+      ...pagePayload("recharges")
+    });
+    state.recharges = result.recharges || [];
+    state.rechargeSummary = Object.assign({
+      totalCount: 0, paidCount: 0, totalRechargeFen: 0, monthRechargeFen: 0, wechatRechargeFen: 0, frozenPendingFen: 0
+    }, result.summary || {});
+    setPageMeta("recharges", result.page);
+  });
+}
+
+function rechargePayLabel(row) {
+  const txn = row.transactionId;
+  if (txn) return "微信支付";
+  if (row.payMode === "balance") return "余额";
+  if (row.payMode === "manual") return "后台录入";
+  return "—";
+}
+
+function rechargeStatusLabel(row) {
+  const s = String(row.status || "").toLowerCase();
+  const pay = String(row.payStatus || "");
+  if (pay === "paid") return { text: "已支付", tone: "good" };
+  if (pay === "refunded") return { text: "已退款", tone: "neutral" };
+  if (pay === "refunding") return { text: "退款中", tone: "warn" };
+  if (pay === "amount_mismatch" || pay === "exception") return { text: "异常", tone: "bad" };
+  if (s === "pending" || pay === "pending") return { text: "待支付", tone: "warn" };
+  if (s === "failed" || pay === "failed") return { text: "失败", tone: "bad" };
+  return { text: pay || s || "—", tone: "neutral" };
+}
+
+function rechargeShippingLabel(row) {
+  if (row.wxShippingSkip === true) return { text: "已忽略", tone: "neutral" };
+  if (row.wxShippingUploaded === true) return { text: "已同步", tone: "good" };
+  if (row.transactionId && row.payStatus === "paid") {
+    return { text: "同步失败", tone: "bad", error: row.wxShippingError || "未上传" };
+  }
+  return { text: "—", tone: "neutral" };
+}
+
 async function deleteCustomerData(customer) {
   if (!customer) return;
   const name = customerDisplayName(customer);
@@ -4355,6 +4833,38 @@ async function deleteCustomerData(customer) {
     const counts = result.counts || {};
     const total = Object.values(counts).reduce((sum, value) => sum + Number(value || 0), 0);
     showToast(total ? `已处理 ${total} 条相关数据` : "未找到可处理的数据");
+    await loadCustomers();
+  });
+}
+
+/** 会员余额调整：非目录商品柜台扣款（如礼盒）或补偿/赠送；走审计原因。 */
+async function adjustMemberBalance() {
+  const customer = selectedCustomer.value;
+  if (!customer) {
+    showToast("请先选择会员");
+    return;
+  }
+  const result = await openActionDialog({
+    mode: "balance_adjust",
+    title: "会员余额调整",
+    message: `${customerDisplayName(customer)} 当前余额 ¥${money(customer.balance)}（本金 ¥${money(customer.principalBalance)} · 赠送 ¥${money(customer.bonusBalance)}）。非目录商品（如礼盒）可在此直接扣减余额；扣款流水进入该会员余额明细并写入审计日志。`,
+    confirmText: "确认调整",
+    danger: true
+  });
+  if (!result) {
+    return;
+  }
+  await withLoading("调整余额", async () => {
+    await callFunction("manageOperations", {
+      action: "adjustMemberBalance",
+      memberId: customer.memberId || "",
+      openid: customer.openid || "",
+      amountYuan: result.amount,
+      direction: result.direction,
+      reason: result.reason,
+      requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    });
+    showToast(result.direction === "debit" ? "余额已扣减" : "余额已增加");
     await loadCustomers();
   });
 }
@@ -5257,8 +5767,7 @@ async function syncWxShippingJumpPath() {
 }
 
 /** 加载已生成的桌码（预览图经云函数合成桌号标签，避免 CDN 跨域/透明底问题） */
-async function loadTableQrs() {
-  try {
+async function loadTableQrs() {  try {
     const result = await callFunction("manageOperations", { action: "listTableQrs" });
     const qrs = (result && result.qrs) || [];
     state.tableQrs = qrs;
@@ -5333,7 +5842,7 @@ async function regenerateTableQr(tableNo) {
 
 /**
  * 把微信小程序码 + 桌号标签合成为一张可打印的 PNG（dataURL）。
- * 原码图是透明底纯码，叠加白底与「xx 号桌」文字后打印即用。
+ * 原码图是透明底纯码，叠加米纸底与「xx 号桌」文字后打印即用。
  */
 function composeTableQrImage(base64, tableNo) {
   return new Promise((resolve, reject) => {
@@ -5346,15 +5855,15 @@ function composeTableQrImage(base64, tableNo) {
         canvas.width = qrSize;
         canvas.height = qrSize + labelHeight;
         const ctx = canvas.getContext("2d");
-        // 白底，避免透明码图直接打印变成黑块
-        ctx.fillStyle = "#ffffff";
+        // 米纸底与后台卡片保持一致，透明码图打印时也有稳定底色。
+        ctx.fillStyle = "#f4ebdd";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(img, 0, 0, qrSize, qrSize);
         // 底部桌号标签，颜色与小程序码 line_color 一致（墨绿）
         ctx.fillStyle = "#173b2a";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.font = `bold ${Math.round(qrSize * 0.1)}px "PingFang SC", "Microsoft YaHei", sans-serif`;
+        ctx.font = `600 ${Math.round(qrSize * 0.1)}px "Songti SC", "STSong", "Noto Serif CJK SC", serif`;
         ctx.fillText(`${tableNo} 号桌`, qrSize / 2, qrSize + labelHeight / 2);
         resolve(canvas.toDataURL("image/png"));
       } catch (error) {
@@ -5394,6 +5903,48 @@ async function downloadTableQr(qr) {
   }
 }
 
+/** 朋友分享码：生成/刷新（scene=share → 首页） */
+async function loadShareQr(force = false) {
+  if (state.shareQr && !force) {
+    return;
+  }
+  await withLoading("生成分享码", async () => {
+    const result = await callFunction("manageOperations", { action: "getShareQr" });
+    if (!result || result.ok === false) {
+      throw new Error((result && result.message) || "分享码生成失败");
+    }
+    state.shareQr = result;
+  });
+}
+
+/** 下载分享码（走云函数 base64，绕开云存储 CORS） */
+async function downloadShareQr() {
+  const qr = state.shareQr;
+  if (!qr || !qr.fileID) {
+    showToast("分享码尚未生成");
+    return;
+  }
+  try {
+    const result = await callFunction("manageOperations", {
+      action: "downloadShareQrFile",
+      data: { fileID: qr.fileID }
+    });
+    if (!result || result.ok === false) {
+      throw new Error((result && result.message) || "下载失败");
+    }
+    const link = document.createElement("a");
+    link.href = `data:image/png;base64,${result.base64}`;
+    link.download = result.fileName || "禾煦朋友分享码.png";
+    link.rel = "noopener";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } catch (error) {
+    console.warn("[shareQr] download error:", error);
+    showToast((error && error.message) || "下载失败，可右键图片另存");
+  }
+}
+
 /** 桌码列表（默认 01-04，合并已生成的） */
 const tableQrList = computed(() => {
   const DEFAULT = ["01", "02", "03", "04"];
@@ -5415,6 +5966,7 @@ function applyKeywordToTab(tab, keyword) {
   if (tab === "reservations") filters.reservationKeyword = keyword;
   if (tab === "signups") filters.signupKeyword = keyword;
   if (tab === "customers") filters.customerKeyword = keyword;
+  if (tab === "recharges") filters.rechargeKeyword = keyword;
   if (tab === "catalog") filters.catalog = keyword;
   if (tab === "audit") filters.auditKeyword = keyword;
   if (tab === "notifications") filters.notificationKeyword = keyword;
@@ -5523,6 +6075,7 @@ function snapshotActiveFilters(tab = state.activeTab) {
   if (tab === "reservations") return { date: state.reservationCalendarDate, status: filters.reservationStatus, keyword: filters.reservationKeyword.trim() };
   if (tab === "signups") return { status: filters.signupStatus, keyword: filters.signupKeyword.trim() };
   if (tab === "customers") return { keyword: filters.customerKeyword.trim() };
+  if (tab === "recharges") return { status: filters.rechargeStatus, keyword: filters.rechargeKeyword.trim() };
   if (tab === "content") return { type: state.contentType };
   if (tab === "audit") return { keyword: filters.auditKeyword.trim() };
   if (tab === "notifications") return { keyword: filters.notificationKeyword.trim() };
@@ -5590,6 +6143,10 @@ async function applySavedView(view) {
     filters.signupKeyword = snapshot.keyword || "";
   }
   if (view.tab === "customers") filters.customerKeyword = snapshot.keyword || "";
+  if (view.tab === "recharges") {
+    filters.rechargeStatus = snapshot.status || "";
+    filters.rechargeKeyword = snapshot.keyword || "";
+  }
   if (view.tab === "content") state.contentType = snapshot.type || "home_carousel";
   if (view.tab === "audit") filters.auditKeyword = snapshot.keyword || "";
   if (view.tab === "notifications") filters.notificationKeyword = snapshot.keyword || "";
@@ -5634,6 +6191,10 @@ function clearActiveFilters() {
     filters.signupKeyword = "";
   }
   if (state.activeTab === "customers") filters.customerKeyword = "";
+  if (state.activeTab === "recharges") {
+    filters.rechargeStatus = "";
+    filters.rechargeKeyword = "";
+  }
   if (state.activeTab === "content") state.contentType = "home_carousel";
   if (state.activeTab === "audit") filters.auditKeyword = "";
   if (state.activeTab === "notifications") filters.notificationKeyword = "";
@@ -6186,7 +6747,15 @@ onBeforeUnmount(() => {
                 </button>
               </div>
               <div class="catalog-filters">
-                <input v-model="filters.catalog" class="line-input" aria-label="筛选商品资料" placeholder="名称 / ID">
+                <input v-model="filters.catalog" class="line-input" aria-label="筛选商品" placeholder="名称 / ID / 类型">
+                <select
+                  v-if="isTeaProductsCollection()"
+                  v-model="filters.catalogProductType"
+                  class="line-input catalog-select"
+                  aria-label="商品类型"
+                >
+                  <option v-for="opt in CATALOG_PRODUCT_TYPE_OPTIONS" :key="opt.value || 'all-types'" :value="opt.value">{{ opt.label }}</option>
+                </select>
                 <select v-model="filters.catalogShelf" class="line-input catalog-select" aria-label="上架状态">
                   <option value="">全部状态</option>
                   <option v-for="opt in CATALOG_SHELF_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
@@ -6221,7 +6790,7 @@ onBeforeUnmount(() => {
                 @click="setCatalogCategoryFilter('')"
               >全部</button>
               <button
-                v-for="cat in managedCategoryNames"
+                v-for="cat in catalogCategoryOptions"
                 :key="`chip-${cat}`"
                 type="button"
                 role="tab"
@@ -6237,7 +6806,10 @@ onBeforeUnmount(() => {
               >{{ isDrinksCollection() ? "配置档位" : "配置分类" }}</button>
             </div>
             <div class="list-header">
-              <h2>{{ catalogListTitle }}</h2>
+              <div>
+                <h2>{{ catalogListTitle }}</h2>
+                <p v-if="isTeaProductsCollection()" class="product-center-hint">统一目录，按商品类型进入对应配置；分类决定小程序展示位置。</p>
+              </div>
               <div class="list-header-actions">
                 <template v-if="hasPermission('catalog.write') && state.selectedCatalogIds.length">
                   <span class="batch-count">已选 {{ state.selectedCatalogIds.length }}</span>
@@ -6245,14 +6817,17 @@ onBeforeUnmount(() => {
                   <button class="ghost-button small" type="button" @click="batchCatalogShelf('on')">批量上架</button>
                   <button class="ghost-button small" type="button" @click="clearCatalogSelection">取消选择</button>
                 </template>
+                <template v-if="hasPermission('catalog.write') && isTeaProductsCollection()">
+                  <button class="secondary-action small" type="button" @click="resetCatalog">新建普通商品</button>
+                  <button class="secondary-action small" type="button" @click="resetFixedGiftBox">新建固定礼盒</button>
+                  <button class="primary-action small" type="button" @click="openGiftBoxEditor(null)">新建自选礼盒</button>
+                </template>
                 <button
-                  v-if="hasPermission('catalog.write')"
+                  v-else-if="hasPermission('catalog.write')"
                   class="primary-action small"
                   type="button"
                   @click="resetCatalog"
-                >
-                  新建
-                </button>
+                >新建</button>
               </div>
             </div>
             <div class="table-wrap">
@@ -6264,13 +6839,14 @@ onBeforeUnmount(() => {
                       <input
                         type="checkbox"
                         :checked="allFilteredCatalogSelected"
-                        :disabled="!filteredCatalog.length"
-                        aria-label="全选当前列表"
+                        :disabled="!batchSelectableCatalogRows.length"
+                        aria-label="全选当前可批量操作的商品"
                         @change="toggleSelectAllFilteredCatalog($event.target.checked)"
                         @click.stop
                       >
                     </th>
                     <th scope="col">{{ catalogTableCols.name }}</th>
+                    <th v-if="isTeaProductsCollection()" scope="col">商品类型</th>
                     <th scope="col">{{ catalogTableCols.category }}</th>
                     <th scope="col">{{ catalogTableCols.price }}</th>
                     <th scope="col">{{ catalogTableCols.meta }}</th>
@@ -6282,46 +6858,49 @@ onBeforeUnmount(() => {
                 <tbody>
                   <tr
                     v-for="item in filteredCatalog"
-                    :key="item.id"
-                    :class="['interactive-row', { selected: state.catalogDrawerOpen && state.selectedCatalogId === item.id }]"
+                    :key="catalogRowKey(item)"
+                    :class="['interactive-row', { selected: isProductCenterRowSelected(item) }]"
                     role="button"
                     tabindex="0"
-                    :aria-selected="state.catalogDrawerOpen && state.selectedCatalogId === item.id"
-                    :aria-label="`编辑资料：${displayName(item)}`"
-                    @click="editCatalog(item)"
-                    @keydown.enter.prevent="editCatalog(item)"
-                    @keydown.space.prevent="editCatalog(item)"
+                    :aria-selected="isProductCenterRowSelected(item)"
+                    :aria-label="`编辑商品：${displayName(item)}`"
+                    @click="editProductCenterRow(item)"
+                    @keydown.enter.prevent="editProductCenterRow(item)"
+                    @keydown.space.prevent="editProductCenterRow(item)"
                   >
                     <td class="col-check" @click.stop>
                       <input
+                        v-if="!isGiftBoxCatalogRow(item)"
                         type="checkbox"
                         :checked="state.selectedCatalogIds.includes(item.id)"
                         :aria-label="`选择 ${displayName(item)}`"
                         @change="toggleCatalogRowSelect(item.id, $event.target.checked)"
                       >
+                      <span v-else class="catalog-no-batch" title="自选礼盒请单独编辑">—</span>
                     </td>
                     <td><strong>{{ displayName(item) }}</strong><small>{{ item.id }}</small></td>
+                    <td v-if="isTeaProductsCollection()"><span :class="['product-type-pill', catalogProductType(item)]">{{ catalogProductTypeLabel(item) }}</span></td>
                     <td>{{ displayCatalogCategory(item) }}</td>
                     <td>{{ displayCatalogPrice(item) }}</td>
                     <td>{{ displayCatalogMeta(item) }}</td>
                     <td>{{ displayInventory(item) }}</td>
                     <td>
-                      <span
-                        :class="[
-                          'status-pill',
-                          isCatalogRemoved(item) || isCatalogOffShelf(item) || deriveCatalogShelfStatus(item) === 'draft' ? 'neutral' : 'good'
-                        ]"
-                      >{{ catalogStatusLabel(item) }}</span>
+                      <span :class="['status-pill', productCenterStatusTone(item)]">{{ productCenterStatusLabel(item) }}</span>
                     </td>
                     <td>
                       <div class="row-actions" @click.stop>
-                        <button v-if="hasPermission('catalog.write')" class="ghost-button small" type="button" @click="editCatalog(item)">编辑</button>
-                        <button v-if="hasPermission('catalog.write')" class="ghost-button small" type="button" @click="toggleCatalog(item)">{{ isCatalogOffShelf(item) ? "恢复" : "下架" }}</button>
+                        <button v-if="hasPermission('catalog.write')" class="ghost-button small" type="button" @click="editProductCenterRow(item)">编辑</button>
                         <button
-                          v-if="hasPermission('catalog.write') && isCatalogOffShelf(item)"
+                          v-if="hasPermission('catalog.write') && !isGiftBoxCatalogRow(item)"
+                          class="ghost-button small"
+                          type="button"
+                          @click="toggleCatalog(item)"
+                        >{{ isCatalogOffShelf(item) ? "恢复" : "下架" }}</button>
+                        <button
+                          v-if="hasPermission('catalog.write') && (isGiftBoxCatalogRow(item) || isCatalogOffShelf(item))"
                           class="ghost-button small danger-text"
                           type="button"
-                          @click="removeCatalog(item)"
+                          @click="removeProductCenterRow(item)"
                         >删除</button>
                       </div>
                     </td>
@@ -6353,6 +6932,10 @@ onBeforeUnmount(() => {
 
                 <!-- ===== 商城茶叶 ===== -->
                 <template v-if="isTeaProductsCollection()">
+                  <label>
+                    <span>商品类型</span>
+                    <input :value="forms.catalog.productType === 'fixed_giftbox' ? '固定礼盒' : '普通商品'" readonly>
+                  </label>
                   <label>
                     <span>名称 <em class="req" aria-label="必填">*</em></span>
                     <input v-model="forms.catalog.name" required placeholder="例如：有机红茶">
@@ -6447,36 +7030,49 @@ onBeforeUnmount(() => {
                     <p class="specs-editor-hint">合计可售库存：{{ forms.catalog.stock || 0 }}</p>
                   </div>
 
-                  <div class="wide image-dropzone-field">
+                                    <div class="wide image-dropzone-field">
                     <span>主图 <em class="req" aria-label="必填">*</em></span>
+                    <input
+                      ref="catalogImageInput"
+                      class="image-dropzone-input"
+                      accept="image/*"
+                      type="file"
+                      @change="uploadFormImage('catalog', $event)"
+                      @click.stop
+                      style="display:none"
+                    >
+                    <div v-if="catalogImages.length" class="catalog-gallery" aria-label="已上传图片（第一张为主图）">
+                      <div v-for="(img, idx) in catalogImages" :key="img" :class="['catalog-gallery-item', { 'is-main': idx === 0 }]">
+                        <img :src="catalogImageUrl(img)" :alt="idx === 0 ? '主图' : ('图片 ' + (idx + 1))">
+                        <em v-if="idx === 0" class="main-badge">主图</em>
+                        <div class="gallery-actions">
+                          <button type="button" title="左移/设为主图" :disabled="idx === 0" @click="moveCatalogImage(idx, -1)">◀</button>
+                          <button type="button" title="右移" :disabled="idx === catalogImages.length - 1" @click="moveCatalogImage(idx, 1)">▶</button>
+                          <button type="button" title="删除" class="gallery-remove" @click="removeCatalogImage(idx)">✕</button>
+                        </div>
+                      </div>
+                      <button type="button" class="catalog-gallery-add" aria-label="添加图片" @click="triggerCatalogImagePick">
+                        <Upload :size="22" :stroke-width="1.6" />
+                        <span>添加</span>
+                      </button>
+                    </div>
                     <div
+                      v-else
                       class="image-dropzone"
-                      :class="{ filled: !!catalogImagePreview, dragging: catalogImageDragOver }"
+                      :class="{ dragging: catalogImageDragOver }"
                       role="button"
                       tabindex="0"
-                      :aria-label="catalogImagePreview ? '更换主图' : '上传主图'"
+                      :aria-label="'上传' + '主图'"
                       @click="triggerCatalogImagePick"
                       @keydown.enter.prevent="triggerCatalogImagePick"
                       @dragover.prevent="catalogImageDragOver = true"
                       @dragleave.prevent="catalogImageDragOver = false"
                       @drop.prevent="onCatalogImageDrop"
                     >
-                      <input
-                        ref="catalogImageInput"
-                        class="image-dropzone-input"
-                        accept="image/*"
-                        type="file"
-                        @change="uploadFormImage('catalog', $event)"
-                        @click.stop
-                      >
-                      <template v-if="catalogImagePreview">
-                        <img :src="catalogImagePreview" alt="商品主图预览">
-                        <div class="image-dropzone-mask">更换图片</div>
-                      </template>
-                      <div v-else class="image-dropzone-empty">
+                      <div class="image-dropzone-empty">
                         <Upload :size="28" :stroke-width="1.6" />
                         <strong>点击上传主图</strong>
-                        <span>{{ uploadState.catalog || "或将图片拖到此处 · JPG / PNG · 建议 1:1" }}</span>
+                        <span>{{ uploadState.catalog || "第一张为主图，可多张 · JPG / PNG · 建议 1:1" }}</span>
                       </div>
                     </div>
                   </div>
@@ -6511,36 +7107,49 @@ onBeforeUnmount(() => {
                   </label>
                   <label class="wide"><span>副标题</span><input v-model="forms.catalog.subtitle" placeholder="点单卡片副文案，可空"></label>
 
-                  <div class="wide image-dropzone-field">
+                                    <div class="wide image-dropzone-field">
                     <span>茶品图 <em class="req" aria-label="必填">*</em></span>
+                    <input
+                      ref="catalogImageInput"
+                      class="image-dropzone-input"
+                      accept="image/*"
+                      type="file"
+                      @change="uploadFormImage('catalog', $event)"
+                      @click.stop
+                      style="display:none"
+                    >
+                    <div v-if="catalogImages.length" class="catalog-gallery" aria-label="已上传图片（第一张为主图）">
+                      <div v-for="(img, idx) in catalogImages" :key="img" :class="['catalog-gallery-item', { 'is-main': idx === 0 }]">
+                        <img :src="catalogImageUrl(img)" :alt="idx === 0 ? '主图' : ('图片 ' + (idx + 1))">
+                        <em v-if="idx === 0" class="main-badge">主图</em>
+                        <div class="gallery-actions">
+                          <button type="button" title="左移/设为主图" :disabled="idx === 0" @click="moveCatalogImage(idx, -1)">◀</button>
+                          <button type="button" title="右移" :disabled="idx === catalogImages.length - 1" @click="moveCatalogImage(idx, 1)">▶</button>
+                          <button type="button" title="删除" class="gallery-remove" @click="removeCatalogImage(idx)">✕</button>
+                        </div>
+                      </div>
+                      <button type="button" class="catalog-gallery-add" aria-label="添加图片" @click="triggerCatalogImagePick">
+                        <Upload :size="22" :stroke-width="1.6" />
+                        <span>添加</span>
+                      </button>
+                    </div>
                     <div
+                      v-else
                       class="image-dropzone"
-                      :class="{ filled: !!catalogImagePreview, dragging: catalogImageDragOver }"
+                      :class="{ dragging: catalogImageDragOver }"
                       role="button"
                       tabindex="0"
-                      :aria-label="catalogImagePreview ? '更换茶品图' : '上传茶品图'"
+                      :aria-label="'上传' + '茶品图'"
                       @click="triggerCatalogImagePick"
                       @keydown.enter.prevent="triggerCatalogImagePick"
                       @dragover.prevent="catalogImageDragOver = true"
                       @dragleave.prevent="catalogImageDragOver = false"
                       @drop.prevent="onCatalogImageDrop"
                     >
-                      <input
-                        ref="catalogImageInput"
-                        class="image-dropzone-input"
-                        accept="image/*"
-                        type="file"
-                        @change="uploadFormImage('catalog', $event)"
-                        @click.stop
-                      >
-                      <template v-if="catalogImagePreview">
-                        <img :src="catalogImagePreview" alt="茶品图预览">
-                        <div class="image-dropzone-mask">更换图片</div>
-                      </template>
-                      <div v-else class="image-dropzone-empty">
+                      <div class="image-dropzone-empty">
                         <Upload :size="28" :stroke-width="1.6" />
                         <strong>点击上传茶品图</strong>
-                        <span>{{ uploadState.catalog || "或将图片拖到此处 · 点单卡片用图" }}</span>
+                        <span>{{ uploadState.catalog || "第一张为主图，可多张 · 点单卡片用第一张" }}</span>
                       </div>
                     </div>
                   </div>
@@ -6588,36 +7197,49 @@ onBeforeUnmount(() => {
                     <input v-model="forms.catalog.time" type="time" step="60">
                   </label>
                   <label v-if="state.collection === 'events'"><span>地点</span><input v-model="forms.catalog.place" placeholder="活动地点"></label>
-                  <div class="wide image-dropzone-field">
+                                    <div class="wide image-dropzone-field">
                     <span>图片 <em class="req" aria-label="必填">*</em></span>
+                    <input
+                      ref="catalogImageInput"
+                      class="image-dropzone-input"
+                      accept="image/*"
+                      type="file"
+                      @change="uploadFormImage('catalog', $event)"
+                      @click.stop
+                      style="display:none"
+                    >
+                    <div v-if="catalogImages.length" class="catalog-gallery" aria-label="已上传图片（第一张为主图）">
+                      <div v-for="(img, idx) in catalogImages" :key="img" :class="['catalog-gallery-item', { 'is-main': idx === 0 }]">
+                        <img :src="catalogImageUrl(img)" :alt="idx === 0 ? '主图' : ('图片 ' + (idx + 1))">
+                        <em v-if="idx === 0" class="main-badge">主图</em>
+                        <div class="gallery-actions">
+                          <button type="button" title="左移/设为主图" :disabled="idx === 0" @click="moveCatalogImage(idx, -1)">◀</button>
+                          <button type="button" title="右移" :disabled="idx === catalogImages.length - 1" @click="moveCatalogImage(idx, 1)">▶</button>
+                          <button type="button" title="删除" class="gallery-remove" @click="removeCatalogImage(idx)">✕</button>
+                        </div>
+                      </div>
+                      <button type="button" class="catalog-gallery-add" aria-label="添加图片" @click="triggerCatalogImagePick">
+                        <Upload :size="22" :stroke-width="1.6" />
+                        <span>添加</span>
+                      </button>
+                    </div>
                     <div
+                      v-else
                       class="image-dropzone"
-                      :class="{ filled: !!catalogImagePreview, dragging: catalogImageDragOver }"
+                      :class="{ dragging: catalogImageDragOver }"
                       role="button"
                       tabindex="0"
-                      :aria-label="catalogImagePreview ? '更换图片' : '上传图片'"
+                      :aria-label="'上传' + '图片'"
                       @click="triggerCatalogImagePick"
                       @keydown.enter.prevent="triggerCatalogImagePick"
                       @dragover.prevent="catalogImageDragOver = true"
                       @dragleave.prevent="catalogImageDragOver = false"
                       @drop.prevent="onCatalogImageDrop"
                     >
-                      <input
-                        ref="catalogImageInput"
-                        class="image-dropzone-input"
-                        accept="image/*"
-                        type="file"
-                        @change="uploadFormImage('catalog', $event)"
-                        @click.stop
-                      >
-                      <template v-if="catalogImagePreview">
-                        <img :src="catalogImagePreview" alt="图片预览">
-                        <div class="image-dropzone-mask">更换图片</div>
-                      </template>
-                      <div v-else class="image-dropzone-empty">
+                      <div class="image-dropzone-empty">
                         <Upload :size="28" :stroke-width="1.6" />
                         <strong>点击上传图片</strong>
-                        <span>{{ uploadState.catalog || "或将图片拖到此处 · JPG / PNG" }}</span>
+                        <span>{{ uploadState.catalog || "第一张为主图，可多张 · JPG / PNG" }}</span>
                       </div>
                     </div>
                   </div>
@@ -6754,6 +7376,62 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
+        <template v-if="state.activeTab === 'catalog'">
+          <!-- 自选礼盒作为商品类型，在统一商品列表中进入此配置抽屉 -->
+          <div v-if="state.giftBoxEditorOpen" class="editor-drawer" role="dialog" aria-modal="true" aria-label="礼盒编辑">
+            <div class="editor-drawer-mask" @click="closeGiftBoxEditor"></div>
+            <aside class="panel-card detail-panel drawer-panel">
+              <div class="panel-title">
+                <h2>{{ giftBoxForm.id ? '编辑自选礼盒' : '新建自选礼盒' }}</h2>
+                <button class="ghost-button icon-action" type="button" aria-label="关闭" @click="closeGiftBoxEditor">×</button>
+              </div>
+              <div class="settings-fields">
+                <label class="wide"><span>礼盒名称 <em class="req">*</em></span><input v-model="giftBoxForm.name" placeholder="如：秋拾双茗礼盒"></label>
+                <label class="wide"><span>分类</span><input v-model="giftBoxForm.category" placeholder="礼盒"></label>
+                <label class="wide"><span>主图地址（可选）</span><input v-model="giftBoxForm.image" placeholder="https:// 或 cloud:// 图片地址"></label>
+                <label class="wide"><span>描述（可选）</span><textarea v-model="giftBoxForm.description" rows="2" placeholder="礼盒卖点文案"></textarea></label>
+                <label class="wide"><span>计价模式</span>
+                  <select v-model="giftBoxForm.priceMode">
+                    <option value="per_brew">按泡计价（每款价 × 泡数 + 包装费）</option>
+                    <option value="whole_box">整盒价（每款一个礼盒价）</option>
+                  </select>
+                </label>
+                <label v-if="giftBoxForm.priceMode === 'per_brew'" class="wide"><span>包装费（元）</span><input v-model="giftBoxForm.boxFeeYuan" type="number" min="0" step="0.01"></label>
+                <label class="wide"><span>选择模式</span>
+                  <select v-model="giftBoxForm.selectionMode">
+                    <option value="single">单选（选 1 款）</option>
+                    <option value="double">双拼（选 2 款）</option>
+                  </select>
+                </label>
+                <label class="wide"><span>最少选择款数</span><input v-model.number="giftBoxForm.minTypes" type="number" min="1" max="9"></label>
+                <label class="wide"><span>最多选择款数</span><input v-model.number="giftBoxForm.maxTypes" type="number" min="1" max="9"></label>
+                <label class="wide"><span>每款泡数</span><input v-model.number="giftBoxForm.brewsPerType" type="number" min="1" max="99"></label>
+                <label class="wide giftbox-switch"><span>允许重复选择同款</span><input type="checkbox" v-model="giftBoxForm.allowDuplicate"></label>
+                <label class="wide"><span>提示文案（可选，如：三拼请咨询客服下单）</span><input v-model="giftBoxForm.note"></label>
+                <label class="wide"><span>礼盒库存</span><input v-model.number="giftBoxForm.stock" type="number" min="0"></label>
+                <label class="wide giftbox-switch"><span>上架</span><input type="checkbox" v-model="giftBoxForm.visible"></label>
+                <label class="wide"><span>排序（小的在前）</span><input v-model.number="giftBoxForm.sort" type="number" min="0"></label>
+              </div>
+              <div class="settings-section giftbox-pool-editor">
+                <div class="settings-row-actions">
+                  <h3>可选茶池（礼盒组件）</h3>
+                  <button class="secondary-action small" type="button" @click="addGiftPoolRow">+ 添加茶品</button>
+                </div>
+                <p class="settings-note">这些茶品是礼盒组成选项，不会在商品列表中重复上架。每项只需填写茶名和{{ giftBoxForm.priceMode === 'whole_box' ? '整盒价' : '每泡价' }}；库存统一按礼盒管理，价格由服务端重算。</p>
+                <div v-for="(row, index) in giftBoxForm.pool" :key="index" class="giftbox-pool-row">
+                  <input v-model="row.name" placeholder="茶名（如：红茶）">
+                  <input v-model="row.priceYuan" type="number" min="0" step="0.01" :placeholder="giftBoxForm.priceMode === 'whole_box' ? '整盒价(元)' : '每泡价(元)'">
+                  <button class="ghost-button small danger-text" type="button" @click="removeGiftPoolRow(index)">×</button>
+                </div>
+              </div>
+              <div class="action-row">
+                <button class="secondary-action" type="button" @click="closeGiftBoxEditor">取消</button>
+                <button class="primary-action" type="button" @click="saveGiftBoxPlanForm">保存礼盒</button>
+              </div>
+            </aside>
+          </div>
+        </template>
+
         <section v-if="state.activeTab === 'orders'" class="list-workspace">
           <article class="panel-card data-panel">
             <div class="panel-toolbar order-biz-toolbar">
@@ -6834,7 +7512,10 @@ onBeforeUnmount(() => {
             <DetailRow label="创建时间" :value="formatDate(selectedOrder.createdAt)" />
             <div class="line-items" v-if="selectedOrder.items?.length">
               <div v-for="item in selectedOrder.items" :key="item.id || item.name" class="line-item">
-                <span>{{ item.name || item.id || "商品" }}</span>
+                <span>
+                  {{ item.name || item.id || "商品" }}
+                  <em v-if="orderItemGiftDetail(item)" class="line-item-detail">{{ orderItemGiftDetail(item) }}</em>
+                </span>
                 <strong>x{{ item.quantity || 1 }}</strong>
               </div>
             </div>
@@ -6997,7 +7678,7 @@ onBeforeUnmount(() => {
                   >{{ item.name }}（库存 {{ item.stock ?? "-" }} · {{ item.id }}）</option>
                 </select>
               </label>
-              <p v-if="inventoryProductOptions.length === 0" class="field-inline-hint wide">暂无该类型商品，请先在商品管理中创建。</p>
+              <p v-if="inventoryProductOptions.length === 0" class="field-inline-hint wide">暂无该类型商品，请先在商品中心创建。</p>
               <label><span>调整数量</span><input v-model.number="inventoryForm.delta" type="number" required placeholder="正数增加，负数减少"></label>
               <label class="wide"><span>原因</span><textarea v-model="inventoryForm.note" rows="4" placeholder="盘点、损耗、补货等"></textarea></label>
               <div class="drawer-actions wide">
@@ -7288,11 +7969,70 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div v-else class="privacy-note">暂无充值或消费记录。</div>
-            <div class="privacy-note">会员联系方式默认脱敏展示；资金数据仅供核对，本页不提供人工改余额操作。</div>
+            <div class="privacy-note">会员联系方式默认脱敏展示。扣减 / 增加余额会写入会员余额明细与审计日志，支持对账。</div>
             <div class="action-row">
+              <button v-if="hasPermission('customers.write')" class="primary-action" type="button" @click="adjustMemberBalance">余额调整</button>
               <button v-if="hasPermission('export.read')" class="secondary-action" type="button" @click="exportCustomerData(selectedCustomer)">导出会员数据</button>
               <button v-if="hasPermission('privacy.delete')" class="danger-action" type="button" @click="deleteCustomerData(selectedCustomer)">删除个人数据</button>
             </div>
+            </aside>
+          </div>
+        </section>
+
+        <section v-if="state.activeTab === 'recharges'" class="list-workspace">
+          <div class="member-overview" aria-label="充值概览">
+            <article><span>累计充值</span><strong>¥{{ money((state.rechargeSummary?.totalRechargeFen || 0) / 100) }}</strong><small>{{ state.rechargeSummary?.paidCount || 0 }} 笔已支付</small></article>
+            <article><span>本月充值</span><strong>¥{{ money((state.rechargeSummary?.monthRechargeFen || 0) / 100) }}</strong><small>仅统计已支付本金</small></article>
+            <article><span>微信支付充值</span><strong>¥{{ money((state.rechargeSummary?.wechatRechargeFen || 0) / 100) }}</strong><small>带微信支付单号的充值</small></article>
+            <article><span>潜在冻结</span><strong>¥{{ money((state.rechargeSummary?.frozenPendingFen || 0) / 100) }}</strong><small>微信已支付但发货未同步</small></article>
+          </div>
+          <article class="panel-card data-panel">
+            <div class="panel-toolbar">
+              <select v-model="filters.rechargeStatus" class="line-select" aria-label="充值状态" @change="resetPageAndLoad('recharges', loadRecharges)">
+                <option value="">全部状态</option>
+                <option value="paid">已支付</option>
+                <option value="pending">待支付</option>
+                <option value="refunded">已退款</option>
+                <option value="failed">失败</option>
+                <option value="exception">异常</option>
+              </select>
+              <input v-model="filters.rechargeKeyword" class="line-input" aria-label="搜索充值记录" placeholder="单号、方案或微信单号" @keydown.enter="resetPageAndLoad('recharges', loadRecharges)">
+            </div>
+            <div class="record-list">
+              <button v-for="row in state.recharges" :key="row._id" type="button" class="record-row" @click="selectRecharge(row)">
+                <strong><span>{{ row.planTitle || '充值' }}</span><em>¥{{ money(rechargeAmountYuan(row)) }}</em></strong>
+                <span class="record-meta">
+                  <span>{{ formatDate(row.paidAt || row.createdAt) }} · {{ rechargeMemberLabel(row) }} · {{ rechargePayLabel(row) }}</span>
+                  <i :class="['record-status', rechargeStatusLabel(row).tone]">{{ rechargeStatusLabel(row).text }}</i>
+                  <i v-if="row.transactionId && row.payStatus === 'paid'" :class="['record-status', rechargeShippingLabel(row).tone]">{{ rechargeShippingLabel(row).text }}</i>
+                </span>
+              </button>
+              <EmptyState v-if="state.recharges.length === 0" title="暂无充值记录" hint="会员在小程序充值后，记录会出现在这里，可用于核对微信支付与资金结算。" :action-label="emptyActionLabel('recharges')" @action="handleEmptyAction('recharges')" />
+            </div>
+            <div v-if="pageMetaFor('recharges').total > pageMetaFor('recharges').pageSize" class="pager">
+              <span>{{ pageRangeText('recharges') }}</span>
+              <button type="button" :disabled="pageMetaFor('recharges').page <= 1" @click="changePage('recharges', -1, loadRecharges)">上一页</button>
+              <button type="button" :disabled="pageMetaFor('recharges').page >= pageMetaFor('recharges').pageCount" @click="changePage('recharges', 1, loadRecharges)">下一页</button>
+            </div>
+          </article>
+          <div v-if="state.drawers.recharge && selectedRecharge" class="editor-drawer" role="dialog" aria-modal="true" aria-label="充值详情">
+            <div class="editor-drawer-mask" @click="closeDrawer('recharge')"></div>
+            <aside class="panel-card detail-panel drawer-panel">
+              <div class="panel-title"><h2>充值详情</h2><button class="ghost-button icon-action" type="button" aria-label="关闭" @click="closeDrawer('recharge')">×</button></div>
+              <DetailRow label="单号" :value="selectedRecharge.orderNo || '-'" />
+              <DetailRow label="会员" :value="rechargeMemberLabel(selectedRecharge)" />
+              <DetailRow label="方案" :value="selectedRecharge.planTitle || '-'" />
+              <DetailRow label="充值本金" :value="`¥${money((selectedRecharge.principalFen || 0) / 100)}`" />
+              <DetailRow label="赠送" :value="`¥${money((selectedRecharge.bonusFen || 0) / 100)}`" />
+              <DetailRow label="实付" :value="`¥${money(rechargeAmountYuan(selectedRecharge))}`" />
+              <DetailRow label="支付方式" :value="rechargePayLabel(selectedRecharge)" />
+              <DetailRow label="微信支付单号" :value="selectedRecharge.transactionId || '-'" />
+              <DetailRow label="支付时间" :value="formatDate(selectedRecharge.paidAt)" />
+              <DetailRow label="创建时间" :value="formatDate(selectedRecharge.createdAt)" />
+              <DetailRow label="状态" :value="rechargeStatusLabel(selectedRecharge).text" />
+              <DetailRow label="发货信息同步" :value="rechargeShippingLabel(selectedRecharge).text" />
+              <p v-if="selectedRecharge.wxShippingError && selectedRecharge.wxShippingUploaded !== true" class="privacy-note">同步失败原因：{{ selectedRecharge.wxShippingError }}</p>
+              <p v-if="selectedRecharge.transactionId && selectedRecharge.payStatus === 'paid' && selectedRecharge.wxShippingUploaded !== true && !selectedRecharge.wxShippingSkip" class="privacy-note">该笔为微信已支付但发货信息未同步：资金仍在微信侧结算周期外。系统看门狗每 10 分钟自动补传，无需手工处理。</p>
             </aside>
           </div>
         </section>
@@ -7817,6 +8557,26 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <div class="settings-subsection">
+                <h3>朋友分享码</h3>
+                <p class="settings-note">扫码直接进入小程序首页，茶叶购买 / 茶室预约 / 沙龙活动 / 堂饮茶单均正常可用（堂饮仅限到店扫桌码）。生成后图片可右键另存，发群或打印。</p>
+                <div class="table-qr-grid">
+                  <div class="table-qr-item">
+                    <div class="table-qr-head">
+                      <span class="table-qr-no">首页分享码</span>
+                      <div class="table-qr-actions">
+                        <button v-if="state.shareQr && state.shareQr.fileID" class="mini-action" type="button" @click="downloadShareQr">下载</button>
+                      </div>
+                    </div>
+                    <img v-if="state.shareQr && state.shareQr.url" class="table-qr-img" :src="state.shareQr.url" alt="朋友分享小程序码" />
+                    <div v-else class="table-qr-empty">未生成</div>
+                  </div>
+                </div>
+                <div class="settings-row-actions">
+                  <button v-if="hasPermission('settings.write')" class="secondary-action" type="button" @click="loadShareQr(true)">{{ state.shareQr ? "重新生成" : "生成分享码" }}</button>
+                  <button class="secondary-action" type="button" @click="loadShareQr(false)">刷新</button>
+                </div>
+              </div>
+              <div class="settings-subsection">
                 <h3>桌面扫码点单码</h3>
                 <p class="settings-note">顾客扫桌上小程序码直接进入点单页并自动绑定桌号。需小程序已发布上线后才能生成，生成后图片可右键另存打印。</p>
                 <div class="table-qr-grid">
@@ -7828,7 +8588,11 @@ onBeforeUnmount(() => {
                         <button v-if="hasPermission('settings.write')" class="mini-action" type="button" @click="regenerateTableQr(qr.tableNo)">重新生成</button>
                       </div>
                     </div>
-                    <img v-if="(qr.previewUrl || qr.url)" class="table-qr-img" :src="qr.previewUrl || qr.url" :alt="qr.tableNo + ' 号桌码'" />
+                    <img v-if="qr.previewUrl" class="table-qr-img" :src="qr.previewUrl" :alt="qr.tableNo + ' 号桌码'" />
+                    <div v-else-if="qr.url" class="table-qr-preview">
+                      <img :src="qr.url" :alt="qr.tableNo + ' 号桌小程序码'" />
+                      <strong>{{ qr.tableNo }} 号桌</strong>
+                    </div>
                     <div v-else class="table-qr-empty">未生成</div>
                   </div>
                 </div>
@@ -7874,7 +8638,7 @@ onBeforeUnmount(() => {
 
       <div v-if="actionDialog.open" class="action-dialog-backdrop" @click.self="cancelActionDialog">
         <form class="action-dialog" role="dialog" aria-modal="true" :aria-label="actionDialog.title" @submit.prevent="submitActionDialog" @keydown.esc.prevent="cancelActionDialog">
-          <span class="dialog-kicker">{{ actionDialog.mode === "reason" || actionDialog.mode === "choice_reason" ? "Audit Required" : "Risk Control" }}</span>
+          <span class="dialog-kicker">{{ actionDialog.mode === "reason" || actionDialog.mode === "choice_reason" || actionDialog.mode === "balance_adjust" ? "Audit Required" : "Risk Control" }}</span>
           <h2>{{ actionDialog.title }}</h2>
           <p>{{ actionDialog.message }}</p>
           <div v-if="actionDialog.expected" class="confirm-target">
@@ -7895,7 +8659,18 @@ onBeforeUnmount(() => {
             <span>{{ actionDialog.amountLabel || "退款金额（元）" }}</span>
             <input v-model="actionDialog.amount" type="number" min="0.01" step="0.01" :max="actionDialog.maxAmount || undefined" placeholder="请输入退款金额">
           </label>
-          <label v-if="actionDialog.mode === 'reason' || actionDialog.mode === 'choice_reason'" class="wide">
+          <label v-if="actionDialog.mode === 'balance_adjust'" class="wide">
+            <span>调整方向</span>
+            <select v-model="actionDialog.direction">
+              <option value="debit">扣减（顾客消费，如礼盒）</option>
+              <option value="credit">增加（补偿 / 赠送）</option>
+            </select>
+          </label>
+          <label v-if="actionDialog.mode === 'balance_adjust'" class="wide">
+            <span>金额（元）</span>
+            <input v-model="actionDialog.amount" type="number" min="0.01" step="0.01" placeholder="请输入调整金额">
+          </label>
+          <label v-if="actionDialog.mode === 'reason' || actionDialog.mode === 'choice_reason' || actionDialog.mode === 'balance_adjust'" class="wide">
             <span>操作原因</span>
             <textarea v-model="actionDialog.reason" rows="4" placeholder="写清楚业务原因，后续会进入审计日志"></textarea>
           </label>
