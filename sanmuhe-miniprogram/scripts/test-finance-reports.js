@@ -405,6 +405,45 @@ const {
     assert.strictEqual(rep.summary.reconciliationDiffCount, 0);
   }
 
+  // 11. 验证隐藏 0 充值会员，以及「一泡 / 单泡」规格别名成本匹配
+  {
+    const members = [
+      { _id: "mz1", _openid: "oz1", name: "未充值用户", createdAt: "2026-10-01T09:00:00+08:00", status: "active" },
+      { _id: "mz2", _openid: "oz2", name: "已充值花完", createdAt: "2026-10-02T09:00:00+08:00", status: "active" }
+    ];
+    const wallets = [
+      { _id: "wz1", _openid: "oz1", memberId: "mz1", balanceFen: 0, principalBalanceFen: 0, bonusBalanceFen: 0 },
+      { _id: "wz2", _openid: "oz2", memberId: "mz2", balanceFen: 0, principalBalanceFen: 0, bonusBalanceFen: 0 }
+    ];
+    const recharges = [
+      { _id: "rcz2", _openid: "oz2", memberId: "mz2", payStatus: "paid", principalFen: 10000, bonusFen: 0, creditFen: 10000, paidAt: "2026-10-02T10:00:00+08:00" }
+    ];
+    const teaProducts = [
+      { _id: "tp_alias", id: "tea-001", name: "有机红茶", specs: [{ label: "单泡", price: 10, teaCostYuan: 4 }] }
+    ];
+    const orders = [
+      {
+        _id: "oz_1", _openid: "oz2", orderNo: "OZ1", payStatus: "paid", payMode: "balance", status: "已完成", total: 100,
+        paidAt: "2026-10-03T10:00:00+08:00",
+        items: [{ id: "tea-001", type: "tea", name: "有机红茶", quantity: 10, options: { unit: "一泡" } }]
+      }
+    ];
+    const ledger = [
+      { _id: "lz1", _openid: "oz2", walletId: "wz2", type: "wechat_recharge", status: "posted", amountFen: 10000, principalFen: 10000, bonusFen: 0, createdAt: "2026-10-02T10:00:00+08:00" },
+      { _id: "lz2", _openid: "oz2", walletId: "wz2", type: "order_payment", status: "posted", amountFen: -10000, principalFen: -10000, bonusFen: 0, createdAt: "2026-10-03T10:00:00+08:00" }
+    ];
+    const rep = buildMemberFinanceReport({
+      members, wallets, recharges, ledger, orders, reservations: [], signups: [],
+      teaProducts, drinks: [], giftBoxPlans: [], overrides: [],
+      startDate: "2026-10-01", endDate: "2026-10-31"
+    });
+    assert.strictEqual(rep.members.length, 1);
+    assert.strictEqual(rep.members[0].name, "已充值花完");
+    assert.strictEqual(rep.members[0].memberNo, 1);
+    assert.strictEqual(rep.summary.memberCount, 1);
+    assert.strictEqual(rep.summary.totalTeaCost, 40);
+  }
+
   console.log("finance, analytics & wechat-bill reconcile regression: ok");
 })().catch((err) => {
   console.error(err);

@@ -255,7 +255,10 @@ function resolveOrderCosts(order = {}, lookup = {}, override = null) {
         if (prod) {
           const unitLabel = cleanText(opts.unit, 40);
           const specs = Array.isArray(prod.specs) ? prod.specs : [];
-          const spec = specs.find((s) => s && s.label === unitLabel) || null;
+          const spec = specs.find((s) => s && s.label === unitLabel)
+            || (unitLabel === "一泡" ? specs.find((s) => s && s.label === "单泡") : null)
+            || (unitLabel === "单泡" ? specs.find((s) => s && s.label === "一泡") : null)
+            || null;
           if (itemTea === null) {
             const c = optionalNum(spec && spec.teaCostYuan) ?? optionalNum(prod.teaCostYuan);
             if (c !== null) {
@@ -481,7 +484,8 @@ function buildMemberFinanceReport({
   startMonth = "",
   endMonth = "",
   startDate = "",
-  endDate = ""
+  endDate = "",
+  includeZeroRecharge = false
 } = {}) {
   const overrideMap = new Map();
   (overrides || []).forEach((ov) => {
@@ -614,7 +618,25 @@ function buildMemberFinanceReport({
   });
 
   const reconciliationDiffs = [];
-  const memberRows = activeMembers.map((member, index) => {
+  const eligibleMembers = includeZeroRecharge
+    ? activeMembers
+    : activeMembers.filter((member) => {
+      const memberId = member._id || "";
+      const openid = member._openid || "";
+      const wallet = walletByOpenid.get(openid) || walletByMemberId.get(memberId) || null;
+      if (wallet && Math.round(num(wallet.balanceFen)) !== 0) return true;
+      if ((rechargesByKey.get(openid) || []).length > 0) return true;
+      if ((rechargesByKey.get(memberId) || []).length > 0) return true;
+      if ((ledgerByKey.get(openid) || []).length > 0) return true;
+      if ((ledgerByKey.get(memberId) || []).length > 0) return true;
+      if (wallet && wallet._id && (ledgerByKey.get(`w:${wallet._id}`) || []).length > 0) return true;
+      if ((ordersByOpenid.get(openid) || []).length > 0) return true;
+      if ((reservationsByOpenid.get(openid) || []).length > 0) return true;
+      if ((signupsByOpenid.get(openid) || []).length > 0) return true;
+      return false;
+    });
+
+  const memberRows = eligibleMembers.map((member, index) => {
     const memberId = member._id || "";
     const openid = member._openid || "";
     const memberName = cleanText(member.name || member.nickName || member.nickname, 40) || "禾煦会员";
