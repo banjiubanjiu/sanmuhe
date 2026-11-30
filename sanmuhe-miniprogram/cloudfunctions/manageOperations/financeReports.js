@@ -96,6 +96,29 @@ function monthRangeList(startMonth, endMonth) {
   return months;
 }
 
+function normalizeDateKey(value) {
+  const raw = String(value || "").trim().replace(/[./]/g, "-");
+  const match = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (!match) return "";
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 2020 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return "";
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (day > lastDay) return "";
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function dateBoundsMs(dateKey) {
+  const normalized = normalizeDateKey(dateKey);
+  if (!normalized) return { startMs: 0, endMs: 0 };
+  const [year, month, day] = normalized.split("-").map(Number);
+  return {
+    startMs: Date.UTC(year, month - 1, day, 0, 0, 0, 0) - BJT_OFFSET_MS,
+    endMs: Date.UTC(year, month - 1, day, 23, 59, 59, 999) - BJT_OFFSET_MS
+  };
+}
+
 function monthBoundsMs(monthKey) {
   const normalized = normalizeMonthKey(monthKey);
   if (!normalized) return { startMs: 0, endMs: 0, startDate: "", endDate: "" };
@@ -456,7 +479,9 @@ function buildMemberFinanceReport({
   giftBoxPlans = [],
   overrides = [],
   startMonth = "",
-  endMonth = ""
+  endMonth = "",
+  startDate = "",
+  endDate = ""
 } = {}) {
   const overrideMap = new Map();
   (overrides || []).forEach((ov) => {
@@ -538,10 +563,37 @@ function buildMemberFinanceReport({
   });
 
   const availableMonths = Array.from(availableMonthSet).sort();
-  const defaultEnd = endMonth || (availableMonths.length ? availableMonths[availableMonths.length - 1] : currentBjtMonth());
-  const defaultStart = startMonth || (availableMonths.length ? availableMonths[Math.max(0, availableMonths.length - 4)] : defaultEnd);
+  const normStartDate = normalizeDateKey(startDate);
+  const normEndDate = normalizeDateKey(endDate);
+  const hasDateRange = Boolean(normStartDate || normEndDate);
+  const resolvedStartDate = normStartDate || (normEndDate ? `${normEndDate.slice(0, 7)}-01` : "");
+  const resolvedEndDate = normEndDate || (normStartDate ? monthBoundsMs(normStartDate.slice(0, 7)).endDate : "");
+  const effectiveStartDate = resolvedStartDate && resolvedEndDate && resolvedStartDate > resolvedEndDate
+    ? resolvedEndDate
+    : resolvedStartDate;
+  const effectiveEndDate = resolvedStartDate && resolvedEndDate && resolvedStartDate > resolvedEndDate
+    ? resolvedStartDate
+    : resolvedEndDate;
+
+  const defaultEnd = (hasDateRange && effectiveEndDate ? effectiveEndDate.slice(0, 7) : "")
+    || endMonth
+    || (availableMonths.length ? availableMonths[availableMonths.length - 1] : currentBjtMonth());
+  const defaultStart = (hasDateRange && effectiveStartDate ? effectiveStartDate.slice(0, 7) : "")
+    || startMonth
+    || (availableMonths.length ? availableMonths[Math.max(0, availableMonths.length - 4)] : defaultEnd);
   const months = monthRangeList(defaultStart, defaultEnd);
-  const monthBoundsMap = new Map(months.map((m) => [m, monthBoundsMs(m)]));
+  const rangeStartMs = hasDateRange && effectiveStartDate ? dateBoundsMs(effectiveStartDate).startMs : 0;
+  const rangeEndMs = hasDateRange && effectiveEndDate ? dateBoundsMs(effectiveEndDate).endMs : 0;
+  const monthBoundsMap = new Map(months.map((m) => {
+    const raw = monthBoundsMs(m);
+    return [m, {
+      ...raw,
+      startMs: rangeStartMs ? Math.max(raw.startMs, rangeStartMs) : raw.startMs,
+      endMs: rangeEndMs ? Math.min(raw.endMs, rangeEndMs) : raw.endMs
+    }];
+  }));
+  const reportStartDate = effectiveStartDate || (months.length ? monthBoundsMs(months[0]).startDate : "");
+  const reportEndDate = effectiveEndDate || (months.length ? monthBoundsMs(months[months.length - 1]).endDate : "");
 
   const monthTotals = {};
   months.forEach((m) => {
@@ -561,9 +613,13 @@ function buildMemberFinanceReport({
     };
   });
 
+  const reconciliationDiffs = [];
   const memberRows = activeMembers.map((member, index) => {
     const memberId = member._id || "";
     const openid = member._openid || "";
+    const memberName = cleanText(member.name || member.nickName || member.nickname, 40) || "禾煦会员";
+    const memberPhone = cleanText(member.phone, 20);
+    const memberCardNo = cleanText(member.cardNo, 40);
     const wallet = walletByOpenid.get(openid) || walletByMemberId.get(memberId) || null;
     const memberRecharges = Array.from(new Map(
       [...(rechargesByKey.get(openid) || []), ...(rechargesByKey.get(memberId) || [])]
@@ -620,7 +676,9 @@ function buildMemberFinanceReport({
           return {
             overrideKey,
             id: r._id || r.orderNo,
-            orderNo: r.orderNo || "",
+            orderNo: r.orderNo || r.rechargeNo || "",
+            transactionId: r.transactionId || "",
+            wxShippingUploaded: r.wxShippingUploaded === true,
             rechargeDate: formatBjtDate(r.paidAt || r.updatedAt || r.createdAt, "."),
             settlementDate: (ov && cleanText(ov.settlementDate, 10)) || "",
             settlementMonth,
@@ -646,6 +704,7 @@ function buildMemberFinanceReport({
         consumptions.push({
           overrideKey,
           sourceType: "order",
+          sourceLabel: o.bizType === "onsite" || o.deliveryMethod === "onsite" ? "堂饮订单" : "零售订单",
           sourceId: o._id,
           orderNo: o.orderNo || "",
           date: formatBjtDate(t, "."),
@@ -671,6 +730,7 @@ function buildMemberFinanceReport({
         consumptions.push({
           overrideKey,
           sourceType: "reservation",
+          sourceLabel: "茶室预约",
           sourceId: res._id,
           orderNo: res.reservationNo || "",
           date: formatBjtDate(t, "."),
@@ -697,6 +757,7 @@ function buildMemberFinanceReport({
         consumptions.push({
           overrideKey,
           sourceType: "signup",
+          sourceLabel: "茶事活动",
           sourceId: s._id,
           orderNo: s.signupNo || "",
           date: formatBjtDate(t, "."),
@@ -734,6 +795,7 @@ function buildMemberFinanceReport({
           consumptions.push({
             overrideKey,
             sourceType: "ledger",
+            sourceLabel: "柜台手扣",
             sourceId: entry._id,
             orderNo: entry.requestId || "",
             date: formatBjtDate(t, "."),
@@ -806,6 +868,7 @@ function buildMemberFinanceReport({
           consumptions.push({
             overrideKey,
             sourceType: "refund",
+            sourceLabel: "余额退款",
             sourceId: entry._id,
             orderNo: entry.reservationNo || entry.orderNo || entry.signupNo || entry.requestId || "",
             date: formatBjtDate(t, "."),
@@ -853,6 +916,21 @@ function buildMemberFinanceReport({
           monthTotals[monthKey].reconciliationDiffTotal = round2(
             monthTotals[monthKey].reconciliationDiffTotal + Math.abs(reconciliationDiff)
           );
+          reconciliationDiffs.push({
+            memberNo: index + 1,
+            memberId,
+            openid,
+            name: memberName,
+            phone: memberPhone,
+            cardNo: memberCardNo,
+            month: monthKey,
+            openingBalance: openingBal,
+            creditTotal: monthCreditSum,
+            consumptionTotal: monthConsSum,
+            expectedEndBalance: expectedEnd,
+            actualEndBalance: endBalance.balance,
+            diff: reconciliationDiff
+          });
         }
       }
 
@@ -870,9 +948,9 @@ function buildMemberFinanceReport({
       memberNo: index + 1,
       memberId,
       openid,
-      name: cleanText(member.name || member.nickName || member.nickname, 40) || "禾煦会员",
-      phone: cleanText(member.phone, 20),
-      cardNo: cleanText(member.cardNo, 40),
+      name: memberName,
+      phone: memberPhone,
+      cardNo: memberCardNo,
       joinedDate: formatBjtDate(member.agreementAcceptedAt || member.createdAt, "."),
       months: monthsData
     };
@@ -897,9 +975,12 @@ function buildMemberFinanceReport({
 
   return {
     months,
+    startDate: reportStartDate,
+    endDate: reportEndDate,
     availableMonths,
     members: memberRows,
     monthTotals,
+    reconciliationDiffs,
     summary
   };
 }
@@ -934,9 +1015,24 @@ function buildWechatCashbookReport({
     if (m._openid) memberByOpenid.set(m._openid, m);
     if (m._id) memberById.set(m._id, m);
   });
+  const resolveMember = (openid, memberId) =>
+    (openid && memberByOpenid.get(openid)) || (memberId && memberById.get(memberId)) || null;
   const resolveMemberName = (openid, memberId) => {
-    const m = (openid && memberByOpenid.get(openid)) || (memberId && memberById.get(memberId));
+    const m = resolveMember(openid, memberId);
     return m ? cleanText(m.name || m.nickName || m.nickname, 40) : "";
+  };
+  const resolveCustomerContact = (record = {}) => {
+    const m = resolveMember(record._openid, record.memberId);
+    const mName = m ? cleanText(m.name || m.nickName || m.nickname, 40) : "";
+    const mPhone = m ? cleanText(m.phone, 30) : "";
+    const rawName = cleanText(record.memberName || record.consignee || record.contactName || record.customerName || record.name, 40);
+    const rawPhone = cleanText(record.memberPhone || record.phone || record.mobile, 30);
+    const name = (!rawName || rawName === "到店顾客" || rawName === "顾客") ? (mName || rawName) : rawName;
+    const phone = (!rawPhone || rawPhone === "现场") ? (mPhone || "") : rawPhone;
+    return {
+      customerName: name || "",
+      customerPhone: phone || ""
+    };
   };
 
   const lookup = buildCatalogCostLookup(teaProducts, drinks, giftBoxPlans);
@@ -989,12 +1085,16 @@ function buildWechatCashbookReport({
       : round2(Math.max(0, (refundGrossFen + roundFen(feeYuan)) / 100));
     if (expenseYuan <= 0) return;
 
+    const refundContact = resolveCustomerContact(record);
     allRows.push({
       overrideKey: refundOverrideKey,
       sourceType: "refund",
+      bizLabel: "微信退款",
       sourceId,
       orderNo: orderNo || "",
       transactionId: transactionId || "",
+      customerName: refundContact.customerName,
+      customerPhone: refundContact.customerPhone,
       date: refundDate,
       settlementDate: refundDate,
       estimatedDate: refundDate,
@@ -1008,11 +1108,17 @@ function buildWechatCashbookReport({
       grossYuan: 0,
       refundGrossYuan,
       feeYuan,
+      subtotalYuan: 0,
+      memberDiscountYuan: 0,
+      couponDiscountYuan: 0,
+      shippingFeeYuan: 0,
       teaCostYuan: null,
       boxCostYuan: null,
       costSource: "n/a",
       productSummary: (rov && cleanText(rov.productSummary, 160)) || defaultProductSummary,
       wxShippingUploaded: true,
+      wxShippingSkip: true,
+      isPotentialFrozen: false,
       isOverridden: Boolean(rov),
       rawOverride: rov || null
     });
@@ -1040,13 +1146,20 @@ function buildWechatCashbookReport({
       ? round2(ov.incomeYuan)
       : round2((grossFen - roundFen(feeYuan)) / 100);
     const memberName = resolveMemberName(r._openid, r.memberId) || cleanText(r.memberName, 40) || "会员";
+    const rcContact = resolveCustomerContact(r);
+    const rcUploaded = r.wxShippingUploaded === true;
+    const rcSkip = r.wxShippingSkip === true;
+    const rcRefunded = String(r.payStatus || "").toLowerCase() === "refunded";
 
     allRows.push({
       overrideKey,
       sourceType: "recharge",
+      bizLabel: "会员充值",
       sourceId: r._id || r.orderNo,
       orderNo: r.orderNo || r.rechargeNo || "",
       transactionId: r.transactionId || "",
+      customerName: rcContact.customerName || memberName,
+      customerPhone: rcContact.customerPhone,
       date: dateField === "paid" ? paidDate : settlementDate,
       settlementDate,
       estimatedDate: est.estimatedDate,
@@ -1059,11 +1172,17 @@ function buildWechatCashbookReport({
       remark: (ov && cleanText(ov.remark, 60)) || "微信小程序",
       grossYuan,
       feeYuan,
+      subtotalYuan: grossYuan,
+      memberDiscountYuan: 0,
+      couponDiscountYuan: 0,
+      shippingFeeYuan: 0,
       teaCostYuan: null,
       boxCostYuan: null,
       costSource: "n/a",
       productSummary: (ov && cleanText(ov.productSummary, 160)) || memberName,
-      wxShippingUploaded: r.wxShippingUploaded === true,
+      wxShippingUploaded: rcUploaded,
+      wxShippingSkip: rcSkip,
+      isPotentialFrozen: Boolean(r.transactionId && !rcUploaded && !rcSkip && !rcRefunded),
       isOverridden: Boolean(ov),
       rawOverride: ov || null
     });
@@ -1107,12 +1226,21 @@ function buildWechatCashbookReport({
       ? "茶饮费用（小程序）"
       : (buyerIsMember ? "会员购买茶叶" : "销售茶叶");
 
+    const ordContact = resolveCustomerContact(o);
+    const ordUploaded = o.wxShippingUploaded === true;
+    const ordSkip = o.wxShippingSkip === true;
+    const ordRefunded = String(o.payStatus || "").toLowerCase() === "refunded";
+    const isOnsite = o.bizType === "onsite" || o.bizType === "dinein" || o.deliveryMethod === "onsite";
+
     allRows.push({
       overrideKey,
       sourceType: "order",
+      bizLabel: isOnsite ? "堂饮茶单" : "零售茶品",
       sourceId: o._id,
       orderNo: o.orderNo || "",
       transactionId: o.transactionId || "",
+      customerName: ordContact.customerName,
+      customerPhone: ordContact.customerPhone,
       date: dateField === "paid" ? paidDate : settlementDate,
       settlementDate,
       estimatedDate: est.estimatedDate,
@@ -1125,11 +1253,17 @@ function buildWechatCashbookReport({
       remark: (ov && cleanText(ov.remark, 60)) || "微信小程序",
       grossYuan,
       feeYuan,
+      subtotalYuan: round2(num(o.subtotal || grossYuan)),
+      memberDiscountYuan: round2(num(o.memberDiscount)),
+      couponDiscountYuan: round2(num(o.couponDiscount)),
+      shippingFeeYuan: round2(num(o.shippingFee)),
       teaCostYuan: costs.teaCostYuan,
       boxCostYuan: costs.boxCostYuan,
       costSource: costs.costSource,
       productSummary: (ov && cleanText(ov.productSummary, 160)) || formatOrderItemsSummary(o),
-      wxShippingUploaded: o.wxShippingUploaded === true,
+      wxShippingUploaded: ordUploaded,
+      wxShippingSkip: ordSkip,
+      isPotentialFrozen: Boolean(o.transactionId && !ordUploaded && !ordSkip && !ordRefunded),
       isOverridden: Boolean(ov),
       rawOverride: ov || null
     });
@@ -1169,12 +1303,20 @@ function buildWechatCashbookReport({
       ? round2(ov.incomeYuan)
       : round2((grossFen - roundFen(feeYuan)) / 100);
 
+    const resContact = resolveCustomerContact(res);
+    const resUploaded = res.wxShippingUploaded === true;
+    const resSkip = res.wxShippingSkip === true;
+    const resRefunded = String(res.payStatus || "").toLowerCase() === "refunded";
+
     allRows.push({
       overrideKey,
       sourceType: "reservation",
+      bizLabel: "茶室预约",
       sourceId: res._id,
       orderNo: res.reservationNo || "",
       transactionId: res.transactionId || "",
+      customerName: resContact.customerName,
+      customerPhone: resContact.customerPhone,
       date: dateField === "paid" ? paidDate : settlementDate,
       settlementDate,
       estimatedDate: est.estimatedDate,
@@ -1187,12 +1329,18 @@ function buildWechatCashbookReport({
       remark: (ov && cleanText(ov.remark, 60)) || "微信小程序",
       grossYuan,
       feeYuan,
+      subtotalYuan: grossYuan,
+      memberDiscountYuan: 0,
+      couponDiscountYuan: 0,
+      shippingFeeYuan: 0,
       teaCostYuan: ov && optionalNum(ov.teaCostYuan) !== null ? round2(ov.teaCostYuan) : null,
       boxCostYuan: ov && optionalNum(ov.boxCostYuan) !== null ? round2(ov.boxCostYuan) : null,
       costSource: ov && (optionalNum(ov.teaCostYuan) !== null || optionalNum(ov.boxCostYuan) !== null) ? "override" : "n/a",
       productSummary: (ov && cleanText(ov.productSummary, 160))
         || `${cleanText(res.roomName || "茶室", 30)} ${cleanText(res.day, 12)} ${cleanText(res.time, 12)}`.trim(),
-      wxShippingUploaded: res.wxShippingUploaded === true,
+      wxShippingUploaded: resUploaded,
+      wxShippingSkip: resSkip,
+      isPotentialFrozen: Boolean(res.transactionId && !resUploaded && !resSkip && !resRefunded),
       isOverridden: Boolean(ov),
       rawOverride: ov || null
     });
@@ -1229,13 +1377,20 @@ function buildWechatCashbookReport({
     const incomeYuan = ov && optionalNum(ov.incomeYuan) !== null
       ? round2(ov.incomeYuan)
       : round2((grossFen - roundFen(feeYuan)) / 100);
+    const sgContact = resolveCustomerContact(s);
+    const sgUploaded = s.wxShippingUploaded === true;
+    const sgSkip = s.wxShippingSkip === true;
+    const sgRefunded = String(s.payStatus || "").toLowerCase() === "refunded";
 
     allRows.push({
       overrideKey,
       sourceType: "signup",
+      bizLabel: "茶事活动",
       sourceId: s._id,
       orderNo: s.signupNo || "",
       transactionId: s.transactionId || "",
+      customerName: sgContact.customerName,
+      customerPhone: sgContact.customerPhone,
       date: dateField === "paid" ? paidDate : settlementDate,
       settlementDate,
       estimatedDate: est.estimatedDate,
@@ -1248,11 +1403,17 @@ function buildWechatCashbookReport({
       remark: (ov && cleanText(ov.remark, 60)) || "微信小程序",
       grossYuan,
       feeYuan,
+      subtotalYuan: grossYuan,
+      memberDiscountYuan: 0,
+      couponDiscountYuan: 0,
+      shippingFeeYuan: 0,
       teaCostYuan: ov && optionalNum(ov.teaCostYuan) !== null ? round2(ov.teaCostYuan) : null,
       boxCostYuan: ov && optionalNum(ov.boxCostYuan) !== null ? round2(ov.boxCostYuan) : null,
       costSource: ov && (optionalNum(ov.teaCostYuan) !== null || optionalNum(ov.boxCostYuan) !== null) ? "override" : "n/a",
       productSummary: (ov && cleanText(ov.productSummary, 160)) || `${cleanText(s.title || "茶事活动", 40)} (${cleanText(s.name, 20)})`.trim(),
-      wxShippingUploaded: s.wxShippingUploaded === true,
+      wxShippingUploaded: sgUploaded,
+      wxShippingSkip: sgSkip,
+      isPotentialFrozen: Boolean(s.transactionId && !sgUploaded && !sgSkip && !sgRefunded),
       isOverridden: Boolean(ov),
       rawOverride: ov || null
     });
@@ -1287,7 +1448,12 @@ function buildWechatCashbookReport({
   let totalFeeFen = 0;
   let totalTeaCostFen = 0;
   let totalBoxCostFen = 0;
+  let totalDiscountFen = 0;
+  let totalShippingFeeFen = 0;
   let missingCostCount = 0;
+  let unshippedWxCount = 0;
+  let unshippedWxGrossFen = 0;
+  let refundCount = 0;
 
   const rows = filtered.map((row) => {
     const incFen = roundFen(row.incomeYuan);
@@ -1297,9 +1463,16 @@ function buildWechatCashbookReport({
     totalExpenseFen += expFen;
     totalGrossFen += roundFen(row.grossYuan);
     totalFeeFen += roundFen(row.feeYuan);
+    totalDiscountFen += roundFen(num(row.memberDiscountYuan) + num(row.couponDiscountYuan));
+    totalShippingFeeFen += roundFen(num(row.shippingFeeYuan));
     if (row.teaCostYuan !== null) totalTeaCostFen += roundFen(row.teaCostYuan);
     if (row.boxCostYuan !== null) totalBoxCostFen += roundFen(row.boxCostYuan);
     if (row.costSource === "missing") missingCostCount += 1;
+    if (row.isPotentialFrozen) {
+      unshippedWxCount += 1;
+      unshippedWxGrossFen += roundFen(row.grossYuan);
+    }
+    if (row.sourceType === "refund") refundCount += 1;
     return Object.assign({}, row, {
       balanceYuan: round2(runningFen / 100)
     });
@@ -1316,14 +1489,223 @@ function buildWechatCashbookReport({
     rows,
     summary: {
       count: rows.length,
+      refundCount,
       totalIncomeYuan: round2(totalIncomeFen / 100),
       totalExpenseYuan: round2(totalExpenseFen / 100),
       closingBalanceYuan: round2(runningFen / 100),
       totalGrossYuan: round2(totalGrossFen / 100),
       totalFeeYuan: round2(totalFeeFen / 100),
+      totalDiscountYuan: round2(totalDiscountFen / 100),
+      totalShippingFeeYuan: round2(totalShippingFeeFen / 100),
       totalTeaCostYuan: round2(totalTeaCostFen / 100),
       totalBoxCostYuan: round2(totalBoxCostFen / 100),
+      missingCostCount,
+      unshippedWxCount,
+      unshippedWxGrossYuan: round2(unshippedWxGrossFen / 100)
+    }
+  };
+}
+
+function prevMonthKey(monthKey) {
+  const normalized = normalizeMonthKey(monthKey) || currentBjtMonth();
+  const [y, m] = normalized.split("-").map(Number);
+  if (m === 1) return `${y - 1}-12`;
+  return `${y}-${String(m - 1).padStart(2, "0")}`;
+}
+
+/**
+ * 月度三表总账勾稽：一屏对平
+ * 1) 微信现金流（收付实现制：会员充值 + 微信直付 - 微信退款 - 手续费）
+ * 2) 会员储值负债变动（期初余额 + 本期增额 - 本期余额净消费 = 期末余额）
+ * 3) 权责经营营收（微信直付 + 会员余额消费 + 线下手动单 - 全部退款）
+ */
+function buildMonthlyReconciliationSummary({
+  members = [],
+  wallets = [],
+  recharges = [],
+  ledger = [],
+  orders = [],
+  reservations = [],
+  signups = [],
+  teaProducts = [],
+  drinks = [],
+  giftBoxPlans = [],
+  overrides = [],
+  month = "",
+  wechatFeeRatePercent = 0.54
+} = {}) {
+  const targetMonth = normalizeMonthKey(month) || currentBjtMonth();
+  const prevMonth = prevMonthKey(targetMonth);
+  const bounds = monthBoundsMs(targetMonth);
+
+  // 1. 微信现金流（支付日口径 & 预计到账日口径同时生成，消除跨月困惑）
+  const cashPaid = buildWechatCashbookReport({
+    members, recharges, orders, reservations, signups,
+    teaProducts, drinks, giftBoxPlans, overrides,
+    month: targetMonth, dateField: "paid", openingBalanceYuan: 0, wechatFeeRatePercent
+  });
+  const cashSettlement = buildWechatCashbookReport({
+    members, recharges, orders, reservations, signups,
+    teaProducts, drinks, giftBoxPlans, overrides,
+    month: targetMonth, dateField: "settlement", openingBalanceYuan: 0, wechatFeeRatePercent
+  });
+
+  let rechargeGrossYuan = 0;
+  let directConsumeGrossYuan = 0;
+  let wechatRechargeRefundGrossYuan = 0;
+  let wechatConsumeRefundGrossYuan = 0;
+  cashPaid.rows.forEach((row) => {
+    if (row.sourceType === "recharge") {
+      rechargeGrossYuan = round2(rechargeGrossYuan + num(row.grossYuan));
+    } else if (row.sourceType === "refund") {
+      if (String(row.overrideKey || "").startsWith("refund_recharge:")) {
+        wechatRechargeRefundGrossYuan = round2(wechatRechargeRefundGrossYuan + num(row.refundGrossYuan));
+      } else {
+        wechatConsumeRefundGrossYuan = round2(wechatConsumeRefundGrossYuan + num(row.refundGrossYuan));
+      }
+    } else {
+      directConsumeGrossYuan = round2(directConsumeGrossYuan + num(row.grossYuan));
+    }
+  });
+  const wechatRefundGrossYuan = round2(wechatRechargeRefundGrossYuan + wechatConsumeRefundGrossYuan);
+  const wechatTotalGrossInYuan = round2(rechargeGrossYuan + directConsumeGrossYuan);
+  const wechatNetCashPaidYuan = round2(cashPaid.summary.totalIncomeYuan - cashPaid.summary.totalExpenseYuan);
+  const wechatNetCashSettlementYuan = round2(cashSettlement.summary.totalIncomeYuan - cashSettlement.summary.totalExpenseYuan);
+
+  // 2. 会员储值负债变动（同时拉 prevMonth 与 targetMonth，精确拿期初余额）
+  const memberRep = buildMemberFinanceReport({
+    members, wallets, recharges, ledger, orders, reservations, signups,
+    teaProducts, drinks, giftBoxPlans, overrides,
+    startMonth: prevMonth, endMonth: targetMonth
+  });
+  const prevTotals = (memberRep.monthTotals && memberRep.monthTotals[prevMonth]) || {};
+  const curTotals = (memberRep.monthTotals && memberRep.monthTotals[targetMonth]) || {};
+  const targetDiffs = (memberRep.reconciliationDiffs || []).filter((d) => d.month === targetMonth);
+
+  // 拆出余额消费毛额与余额退款
+  let balanceConsumeGrossYuan = 0;
+  let balanceRefundYuan = 0;
+  (memberRep.members || []).forEach((m) => {
+    const md = m.months && m.months[targetMonth];
+    if (!md) return;
+    (md.consumptions || []).forEach((c) => {
+      if (c.sourceType === "refund" || num(c.amount) < 0) {
+        balanceRefundYuan = round2(balanceRefundYuan + Math.abs(num(c.amount)));
+      } else {
+        balanceConsumeGrossYuan = round2(balanceConsumeGrossYuan + num(c.amount));
+      }
+    });
+  });
+  const balanceConsumeNetYuan = round2(balanceConsumeGrossYuan - balanceRefundYuan);
+
+  // 3. 线下/手动单（排除 wechat 与 balance）
+  let manualGrossYuan = 0;
+  let manualRefundYuan = 0;
+  const inMonth = (val) => {
+    const t = toMs(val);
+    return t >= bounds.startMs && t <= bounds.endMs;
+  };
+  const collectManual = (list, totalFn) => {
+    (list || []).forEach((rec) => {
+      if (!rec || !hasBeenPaid(rec)) return;
+      const mode = String(rec.payMode || "").toLowerCase();
+      if (mode === "wechat" || mode === "balance") return;
+      if (rec.transactionId) return;
+      const total = round2(totalFn(rec));
+      if (total <= 0) return;
+      if (inMonth(rec.paidAt || rec.createdAt)) {
+        manualGrossYuan = round2(manualGrossYuan + total);
+      }
+      if (hasSucceededRefund(rec, total) && inMonth(rec.refundedAt || rec.updatedAt || rec.paidAt)) {
+        manualRefundYuan = round2(manualRefundYuan + resolveRefundAmountYuan(rec, total));
+      }
+    });
+  };
+  collectManual(orders, (o) => num(o.total));
+  collectManual(reservations, (r) => num(r.total || r.price));
+  collectManual(signups, (s) => num(s.total || s.price));
+
+  const wechatDirectNetYuan = round2(directConsumeGrossYuan - wechatConsumeRefundGrossYuan);
+  const manualNetYuan = round2(manualGrossYuan - manualRefundYuan);
+  const totalGrossRevenueYuan = round2(directConsumeGrossYuan + balanceConsumeGrossYuan + manualGrossYuan);
+  const totalConsumeRefundYuan = round2(wechatConsumeRefundGrossYuan + balanceRefundYuan + manualRefundYuan);
+  const netRevenueYuan = round2(totalGrossRevenueYuan - totalConsumeRefundYuan);
+
+  const teaCostYuan = round2(num(cashPaid.summary.totalTeaCostYuan) + num(curTotals.teaCostTotal));
+  const boxCostYuan = round2(num(cashPaid.summary.totalBoxCostYuan) + num(curTotals.boxCostTotal));
+  const totalCostYuan = round2(teaCostYuan + boxCostYuan);
+  const missingCostCount = Number(cashPaid.summary.missingCostCount || 0) + Number(curTotals.missingCostCount || 0);
+  const estimatedGrossProfitYuan = round2(netRevenueYuan - totalCostYuan);
+
+  const cashBridgeDiff = round2(
+    (wechatTotalGrossInYuan - wechatRefundGrossYuan) - (wechatNetCashPaidYuan + num(cashPaid.summary.totalFeeYuan))
+  );
+  const walletExpectedClose = round2(num(prevTotals.endBalanceTotal) + num(curTotals.actualCredit) - num(curTotals.consumptionTotal));
+  const walletCloseDiff = round2(num(curTotals.endBalanceTotal) - walletExpectedClose);
+  const revenueBridgeDiff = round2((wechatDirectNetYuan + balanceConsumeNetYuan + manualNetYuan) - netRevenueYuan);
+
+  return {
+    month: targetMonth,
+    prevMonth,
+    feeRatePercent: cashPaid.feeRatePercent,
+    wechatCash: {
+      rechargeGrossYuan,
+      directConsumeGrossYuan,
+      totalGrossInYuan: wechatTotalGrossInYuan,
+      rechargeRefundGrossYuan: wechatRechargeRefundGrossYuan,
+      consumeRefundGrossYuan: wechatConsumeRefundGrossYuan,
+      totalRefundGrossYuan: wechatRefundGrossYuan,
+      feeNetYuan: cashPaid.summary.totalFeeYuan,
+      netCashPaidYuan: wechatNetCashPaidYuan,
+      netCashSettlementYuan: wechatNetCashSettlementYuan,
+      settlementTimingDiffYuan: round2(wechatNetCashSettlementYuan - wechatNetCashPaidYuan),
+      potentialFrozenCount: cashPaid.summary.unshippedWxCount,
+      potentialFrozenYuan: cashPaid.summary.unshippedWxGrossYuan,
+      paidCount: cashPaid.summary.count,
+      settlementCount: cashSettlement.summary.count
+    },
+    memberLiability: {
+      openingBalanceYuan: round2(prevTotals.endBalanceTotal || 0),
+      openingPrincipalYuan: round2(prevTotals.endPrincipalTotal || 0),
+      openingBonusYuan: round2(prevTotals.endBonusTotal || 0),
+      rechargePrincipalYuan: round2(curTotals.rechargePrincipal || 0),
+      actualCreditYuan: round2(curTotals.actualCredit || 0),
+      balanceConsumeGrossYuan,
+      balanceRefundYuan,
+      balanceConsumeNetYuan,
+      closingBalanceYuan: round2(curTotals.endBalanceTotal || 0),
+      closingPrincipalYuan: round2(curTotals.endPrincipalTotal || 0),
+      closingBonusYuan: round2(curTotals.endBonusTotal || 0),
+      reconciliationDiffCount: targetDiffs.length,
+      reconciliationDiffTotal: round2(curTotals.reconciliationDiffTotal || 0),
+      reconciliationDiffs: targetDiffs
+    },
+    accrualRevenue: {
+      wechatDirectGrossYuan: directConsumeGrossYuan,
+      wechatConsumeRefundYuan: wechatConsumeRefundGrossYuan,
+      wechatDirectNetYuan,
+      balanceConsumeGrossYuan,
+      balanceRefundYuan,
+      balanceConsumeNetYuan,
+      manualGrossYuan,
+      manualRefundYuan,
+      manualNetYuan,
+      totalGrossRevenueYuan,
+      totalRefundYuan: totalConsumeRefundYuan,
+      netRevenueYuan,
+      teaCostYuan,
+      boxCostYuan,
+      totalCostYuan,
+      estimatedGrossProfitYuan,
       missingCostCount
+    },
+    checks: {
+      walletBalanced: targetDiffs.length === 0 && Math.abs(walletCloseDiff) < 0.02,
+      walletCloseDiff,
+      cashBridgeBalanced: Math.abs(cashBridgeDiff) < 0.05,
+      cashBridgeDiff,
+      revenueBridgeBalanced: Math.abs(revenueBridgeDiff) < 0.02,
+      revenueBridgeDiff
     }
   };
 }
@@ -1331,6 +1713,7 @@ function buildWechatCashbookReport({
 module.exports = {
   buildMemberFinanceReport,
   buildWechatCashbookReport,
+  buildMonthlyReconciliationSummary,
   estimateSettlement,
   computeMemberBalanceAt,
   resolveOrderCosts,

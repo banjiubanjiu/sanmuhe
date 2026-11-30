@@ -1,7 +1,7 @@
 const cloud = require("wx-server-sdk");
 const { hydrateEnv } = require("./secrets");
 const { buildAnalytics, normalizeRangeDays } = require("./analytics");
-const { buildMemberFinanceReport, buildWechatCashbookReport } = require("./financeReports");
+const { buildMemberFinanceReport, buildWechatCashbookReport, buildMonthlyReconciliationSummary } = require("./financeReports");
 const {
   uploadExpressShipping,
   uploadPickupOrOnsiteShipping,
@@ -234,7 +234,7 @@ function money(value) {
   return (Math.max(0, Number(value) || 0) / 100).toFixed(2);
 }
 
-/** 门店后台履约需要完整手机号（自提核销等），不再脱敏 */
+/** 门店后台履约与财务对账需要完整姓名/手机号/单号/备注，不再脱敏 */
 function maskPhone(value) {
   return cleanText(value, 40);
 }
@@ -248,64 +248,31 @@ function maskOpenid(value) {
 }
 
 function maskName(value) {
-  const text = cleanText(value, 40);
-  if (!text) {
-    return "";
-  }
-  if (text === "已匿名") {
-    return text;
-  }
-  return text.length <= 1 ? "*" : `${text.slice(0, 1)}*`;
+  return cleanText(value, 40);
 }
 
 function maskTrackingNo(value) {
-  const text = cleanText(value, 80);
-  if (!text) {
-    return "";
-  }
-  return text.length > 6 ? `${text.slice(0, 2)}***${text.slice(-4)}` : "***";
+  return cleanText(value, 80);
 }
 
 function maskAuditScalar(key, value) {
   if (value === undefined || value === null || value === "") {
     return value === undefined ? null : value;
   }
-  if (/^(phone|mobile)$/i.test(key)) {
-    return maskPhone(value);
-  }
   if (/^(_openid|openid)$/i.test(key)) {
-    return maskOpenid(value);
-  }
-  if (/^(consignee|contactName|customerName|recipientName|receiverName)$/i.test(key)) {
-    return maskName(value);
-  }
-  if (/^(address|remark)$/i.test(key)) {
-    return "已脱敏";
-  }
-  if (/^trackingNo$/i.test(key)) {
-    return maskTrackingNo(value);
+    return cleanText(value, 80);
   }
   return value;
 }
 
 function redactAuditValue(key, value) {
-  const sensitive = /^(phone|mobile|_openid|openid|consignee|contactName|customerName|recipientName|receiverName|address|remark|trackingNo)$/i.test(key);
-  if (sensitive && value && typeof value === "object" && !Array.isArray(value)) {
-    return Object.keys(value).reduce((result, childKey) => {
-      result[childKey] = maskAuditScalar(key, value[childKey]);
-      return result;
-    }, {});
-  }
-  if (sensitive) {
-    return maskAuditScalar(key, value);
-  }
   if (Array.isArray(value)) {
     return value.map((item) => redactAuditValue(key, item));
   }
   if (value && typeof value === "object") {
     return redactAuditDetail(value);
   }
-  return value;
+  return maskAuditScalar(key, value);
 }
 
 function redactAuditDetail(detail = {}) {
@@ -350,6 +317,7 @@ const allowedActions = new Set([
   "checkInSignup",
   "listCustomers",
   "listRecharges",
+  "listWalletLedger",
   "exportCustomerData",
   "deleteCustomerData",
   "listAuditLogs",
@@ -364,7 +332,10 @@ const allowedActions = new Set([
   "getAnalytics",
   "getMemberFinanceReport",
   "getWechatCashbookReport",
+  "getFinanceOverview",
+  "saveCashbookOpeningBalance",
   "saveFinanceOverride",
+  "batchSaveFinanceOverrides",
   "listContent",
   "saveContent",
   "deleteContent",
@@ -957,9 +928,9 @@ function getManualFulfillmentStatus(order) {
   if (order && order.deliveryMethod === "shipping") {
     return "待发货";
   }
-  // 堂饮：确认后记为已付款；自提：待自提
+  // 堂饮：付款确认即闭环（「已完成」）；自提：待自提
   if (order && order.deliveryMethod === "onsite") {
-    return "已付款";
+    return "已完成";
   }
   return "待自提";
 }
@@ -1201,33 +1172,100 @@ function buildOrderBizWhere(bizType) {
   return null;
 }
 
-function enrichOrderForAdmin(order = {}) {
+function resolveMemberDisplayName(member = {}) {
+  if (!member || typeof member !== "object") return "";
+  return cleanText(member.name || member.nickName || member.nickname, 40);
+}
+
+async function batchLookupMembers({ memberIds = [], openids = [] } = {}) {
+  const byId = new Map();
+  const byOpenid = new Map();
+  const uniqIds = [...new Set((memberIds || []).map((v) => cleanText(v, 80)).filter(Boolean))];
+  const uniqOpenids = [...new Set((openids || []).map((v) => cleanText(v, 80)).filter(Boolean))];
+
+  const recordMember = (m) => {
+    if (!m || typeof m !== "object") return;
+    if (m._id) {
+      const prev = byId.get(m._id);
+      if (!prev || m.status === "active") byId.set(m._id, m);
+    }
+    if (m._openid) {
+      const prev = byOpenid.get(m._openid);
+      if (!prev || m.status === "active") byOpenid.set(m._openid, m);
+    }
+  };
+
+  try {
+    for (let i = 0; i < uniqIds.length; i += 100) {
+      const slice = uniqIds.slice(i, i + 100);
+      const res = await db.collection("members").where({ _id: _.in(slice) }).limit(100).get();
+      (res.data || []).forEach(recordMember);
+    }
+  } catch (error) {
+    // 忽略单个查询失败
+  }
+
+  try {
+    const missingOpenids = uniqOpenids.filter((o) => !byOpenid.has(o));
+    for (let i = 0; i < missingOpenids.length; i += 100) {
+      const slice = missingOpenids.slice(i, i + 100);
+      const res = await db.collection("members").where({ _openid: _.in(slice) }).limit(100).get();
+      (res.data || []).forEach(recordMember);
+    }
+  } catch (error) {
+    // 忽略单个查询失败
+  }
+
+  return {
+    byId,
+    byOpenid,
+    resolve(memberId, openid) {
+      return (memberId && byId.get(memberId)) || (openid && byOpenid.get(openid)) || null;
+    }
+  };
+}
+
+function enrichOrderForAdmin(order = {}, memberLookup = null) {
   if (!order || typeof order !== "object") {
     return order;
   }
   const bizType = resolveOrderBizType(order);
+  const member = memberLookup ? memberLookup.resolve(order.memberId, order._openid) : null;
+  const memberName = cleanText(order.memberName, 40) || resolveMemberDisplayName(member);
+  const memberPhone = cleanText(member && member.phone, 30);
+  const memberCardNo = cleanText(order.memberCardNo || (member && member.cardNo), 40);
+  const rawName = cleanText(order.consignee || order.name || order.contactName, 40);
+  const rawPhone = cleanText(order.phone || order.mobile, 30);
+  const isPlaceholderName = !rawName || rawName === "到店顾客" || rawName === "顾客";
+  const isPlaceholderPhone = !rawPhone || rawPhone === "现场";
   return Object.assign({}, order, {
     bizType,
     bizLabel: orderBizLabel(bizType),
-    fulfillmentLabel: orderFulfillmentLabel(order)
+    fulfillmentLabel: orderFulfillmentLabel(order),
+    memberId: order.memberId || (member && member._id) || "",
+    memberName,
+    memberPhone,
+    memberCardNo,
+    consignee: isPlaceholderName && memberName ? memberName : (order.consignee || rawName),
+    phone: isPlaceholderPhone && memberPhone ? memberPhone : (order.phone || rawPhone)
   });
 }
 
 /**
  * 店员待办队列状态（按业务线）
- * - dinein：已付/制作中/待确认（店内交付）
+ * - dinein：仅待确认/历史制作中（堂饮在线付款即已完成，不进待办）
  * - retail：待发货/待自提
- * - 全部：上述 + 待支付（防漏单）
+ * - 全部：待支付/待确认/历史制作中/待发货/待自提
  */
 function todoStatusesForBiz(bizType) {
   const normalized = normalizeOrderBizType(bizType);
   if (normalized === "dinein") {
-    return ["已付款", "制作中", "待确认"];
+    return ["待确认", "制作中"];
   }
   if (normalized === "retail") {
     return ["待发货", "待自提"];
   }
-  return ["待支付", "待确认", "已付款", "制作中", "待发货", "待自提"];
+  return ["待支付", "待确认", "制作中", "待发货", "待自提"];
 }
 
 function parseStatusList(event = {}) {
@@ -1290,9 +1328,12 @@ async function listOrdersForAdmin(event = {}) {
     keyword,
     keywordFields: [
       "orderNo",
+      "transactionId",
       "name",
       "contactName",
       "consignee",
+      "memberName",
+      "memberCardNo",
       "phone",
       "mobile",
       "pickupNote",
@@ -1328,8 +1369,14 @@ async function listOrdersForAdmin(event = {}) {
     }
   }
 
+  const rawItems = result.items || [];
+  const memberLookup = await batchLookupMembers({
+    memberIds: rawItems.map((o) => o.memberId),
+    openids: rawItems.map((o) => o._openid)
+  });
+
   return {
-    items: (result.items || []).map(enrichOrderForAdmin),
+    items: rawItems.map((o) => enrichOrderForAdmin(o, memberLookup)),
     page: result.page,
     meta: {
       queue: queue || "",
@@ -2803,14 +2850,17 @@ function ledgerRecordTime(record = {}) {
 
 function ledgerTypeLabel(type) {
   const labels = {
+    recharge: "会员充值",
     wechat_recharge: "微信充值",
     test_recharge: "模拟充值",
     order_payment: "订单余额支付",
     reservation_payment: "茶室余额支付",
     signup_payment: "活动余额支付",
+    event_signup_payment: "活动余额支付",
     order_refund: "订单退款",
     reservation_refund: "预约退款",
     signup_refund: "活动退款",
+    event_signup_refund: "活动退款",
     recharge_refund: "充值退款",
     balance_adjustment: "余额调整"
   };
@@ -2910,7 +2960,7 @@ function summarizeMembers(members, wallets, recharges, ledger, orders) {
     ].map((row) => [row._id, row])).values());
     const memberOrders = (ordersByOpenid.get(openid) || [])
       .sort((a, b) => recordTimeRank(b.paidAt || b.updatedAt || b.createdAt) - recordTimeRank(a.paidAt || a.updatedAt || a.createdAt));
-    const orderSpend = memberOrders.reduce((sum, order) => sum + number(order.total), 0);
+    const orderSpend = memberOrders.reduce((sum, order) => sum + orderNetRevenueYuan(order), 0);
     const latestRechargeAt = memberRecharges.reduce((latest, row) => Math.max(latest, recordTimeRank(rechargeRecordTime(row))), 0);
     const latestOrderAt = memberOrders.reduce((latest, row) => Math.max(latest, recordTimeRank(row.paidAt || row.updatedAt || row.createdAt)), 0);
     const latestAt = Math.max(recordTimeRank(memberRecordTime(member)), latestRechargeAt, latestOrderAt);
@@ -2971,89 +3021,126 @@ function summarizeMembers(members, wallets, recharges, ledger, orders) {
 
 /**
  * 充值记录列表（会员储值流水）。用于后台资金核对：
- * 含微信支付单号 transactionId、支付状态、发货信息上传状态（wxShippingUploaded/Error），
- * 可定位「已支付但资金未结算」的充值单（微信侧冻结）。
+ * 含会员姓名/手机号/卡号、微信支付单号 transactionId、支付状态、发货信息上传状态（wxShippingUploaded/Error），
+ * 支持按单号/微信单号/方案/会员姓名/手机号/卡号搜索。
  */
 async function listRecharges(event) {
   const status = cleanText(event.status, 20);
-  const where = {};
-  if (status && status !== "all") {
-    where.status = status;
-  }
-  const result = await readCollectionPage("recharge_orders", {
-    where,
-    keyword: cleanText(event.keyword, 80),
-    keywordFields: ["orderNo", "rechargeNo", "planTitle", "transactionId"],
-    orderBy: "createdAt",
-    event
+  const keyword = cleanText(event.keyword, 80).toLowerCase();
+  const [rechargesMeta, membersMeta] = await Promise.all([
+    readAllCollectionWithMeta("recharge_orders"),
+    readAllCollectionWithMeta("members")
+  ]);
+
+  const memberById = new Map();
+  const memberByOpenid = new Map();
+  (membersMeta.rows || []).forEach((m) => {
+    if (!m) return;
+    if (m._id) {
+      const prev = memberById.get(m._id);
+      if (!prev || m.status === "active") memberById.set(m._id, m);
+    }
+    if (m._openid) {
+      const prev = memberByOpenid.get(m._openid);
+      if (!prev || m.status === "active") memberByOpenid.set(m._openid, m);
+    }
   });
 
-  // 批量补全会员昵称/手机号
-  const memberIds = [...new Set((result.items || []).map((row) => row.memberId || "" ).filter(Boolean))];
-  const memberMap = {};
-  if (memberIds.length) {
-    try {
-      const memberRes = await db.collection("members").where({ _id: _.in(memberIds) }).limit(100).get();
-      (memberRes.data || []).forEach((member) => {
-        memberMap[member._id] = member;
+  const enrichedAll = (rechargesMeta.rows || [])
+    .slice()
+    .sort((a, b) => recordTimeRank(b.createdAt || b.paidAt) - recordTimeRank(a.createdAt || a.paidAt))
+    .map((row) => {
+      const member = (row.memberId && memberById.get(row.memberId)) || (row._openid && memberByOpenid.get(row._openid)) || null;
+      const memberName = cleanText(row.memberName, 40) || resolveMemberDisplayName(member);
+      const memberPhone = cleanText(row.memberPhone || (member && member.phone), 30);
+      const memberCardNo = cleanText(row.memberCardNo || (member && member.cardNo), 40);
+      return Object.assign({}, row, {
+        memberName,
+        memberPhone,
+        memberCardNo
       });
-    } catch (error) {
-      // 会员信息缺失不阻断列表
-    }
-  }
-  const recharges = (result.items || []).map((row) => Object.assign({}, row, {
-    memberName: (memberMap[row.memberId] && (memberMap[row.memberId].nickName || memberMap[row.memberId].nickname)) || "",
-    memberPhone: (memberMap[row.memberId] && memberMap[row.memberId].phone) || ""
-  }));
+    });
+
+  const statusFiltered = status && status !== "all"
+    ? enrichedAll.filter((row) => String(row.status || row.payStatus || "") === status)
+    : enrichedAll;
+
+  const matched = keyword
+    ? statusFiltered.filter((row) => [
+      row.orderNo,
+      row.rechargeNo,
+      row.planTitle,
+      row.transactionId,
+      row.memberName,
+      row.memberPhone,
+      row.memberCardNo,
+      row._openid
+    ].join(" ").toLowerCase().includes(keyword))
+    : statusFiltered;
+
+  const paged = paginateArray(matched, event);
 
   return {
     ok: true,
-    recharges,
-    page: result.page,
-    summary: await summarizeRecharges(status)
+    recharges: paged.items,
+    page: paged.page,
+    summary: summarizeRechargesFromRows(statusFiltered),
+    dataScope: {
+      maxRows: FINANCE_READ_LIMIT,
+      truncated: Boolean(rechargesMeta.truncated || membersMeta.truncated)
+    }
   };
 }
 
-/** 充值汇总（按当前筛选状态）：总额/本月/微信支付/潜在冻结（微信支付且发货未上传） */
-async function summarizeRecharges(status) {
-  const where = {};
-  if (status && status !== "all") {
-    where.status = status;
-  }
-  let rows = [];
-  try {
-    const res = await db.collection("recharge_orders").where(where).limit(1000).get();
-    rows = res.data || [];
-  } catch (error) {
-    rows = [];
-  }
-  const paid = rows.filter((row) => row.payStatus === "paid");
-  const now = new Date();
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+/** 充值汇总（北京时间口径）：总额/本月/微信支付/潜在冻结/已退款 */
+function summarizeRechargesFromRows(rows = []) {
+  const paidStatuses = new Set(["paid", "partial_refunded", "refunded", "paid_retained"]);
+  const paid = (rows || []).filter((row) => paidStatuses.has(String(row.payStatus || "").toLowerCase()));
+  const currentMonth = todayKey().slice(0, 7);
   const pickAmount = (row) => Math.max(0, Number(row.payAmountFen ?? row.principalFen) || 0);
+  const pickRefundFen = (row) => {
+    const ps = String(row.payStatus || "").toLowerCase();
+    const explicit = Math.max(
+      Math.round((Number(row.refundAmount) || 0) * 100),
+      Math.round(Number(row.refundAmountFen) || 0)
+    );
+    if (explicit > 0) return Math.min(pickAmount(row), explicit);
+    return ps === "refunded" ? pickAmount(row) : 0;
+  };
   const sumFen = (list) => list.reduce((sum, row) => sum + pickAmount(row), 0);
+  const sumRefundFen = (list) => list.reduce((sum, row) => sum + pickRefundFen(row), 0);
+  const activePaid = paid.filter((row) => String(row.payStatus || "").toLowerCase() !== "refunded");
+
   return {
     totalCount: rows.length,
     paidCount: paid.length,
     totalRechargeFen: sumFen(paid),
-    monthRechargeFen: sumFen(paid.filter((row) => recordTimeRank(rechargeRecordTime(row)) >= monthStart)),
+    refundedFen: sumRefundFen(paid),
+    netRechargeFen: Math.max(0, sumFen(paid) - sumRefundFen(paid)),
+    monthRechargeFen: sumFen(paid.filter((row) => dateKey(rechargeRecordTime(row)).slice(0, 7) === currentMonth)),
     wechatRechargeFen: sumFen(paid.filter((row) => row.transactionId)),
-    // 潜在冻结：微信支付、已支付、发货信息未成功上传且未标记跳过
-    frozenPendingFen: sumFen(paid.filter((row) => row.transactionId && row.wxShippingUploaded !== true && row.wxShippingSkip !== true))
+    // 潜在冻结：微信支付、已支付且未全额退款、发货信息未成功上传且未标记跳过
+    frozenPendingFen: sumFen(activePaid.filter((row) => row.transactionId && row.wxShippingUploaded !== true && row.wxShippingSkip !== true)),
+    frozenPendingCount: activePaid.filter((row) => row.transactionId && row.wxShippingUploaded !== true && row.wxShippingSkip !== true).length
   };
 }
 
 async function listMembers(event) {
-  const pageKey = `${cleanText(event.keyword, 80)||""}:${Number(event.page)||1}:${Number(event.pageSize)||20}`;
+  const pageKey = `${cleanText(event.keyword, 80)||""}:${Number(event.page)||1}:${Number(event.pageSize)||20}:${event.exportAll ? "exp" : ""}`;
   return adminCache(`members:${pageKey}`, 3000, async () => {
     const keyword = cleanText(event.keyword, 80).toLowerCase();
-    const [members, wallets, recharges, ledger, orders] = await Promise.all([
-      readCollection("members", { limit: 1000 }),
-      readCollection("wallet_accounts", { limit: 1000 }),
-      readCollection("recharge_orders", { orderBy: "createdAt", limit: 1000 }),
-      readCollection("wallet_ledger", { orderBy: "createdAt", limit: 1000 }),
-      readCollection("orders", { orderBy: "createdAt", limit: 1000 })
+    const [membersMeta, walletsMeta, rechargesMeta, ledgerMeta, ordersMeta] = await Promise.all([
+      readAllCollectionWithMeta("members"),
+      readAllCollectionWithMeta("wallet_accounts"),
+      readAllCollectionWithMeta("recharge_orders"),
+      readAllCollectionWithMeta("wallet_ledger"),
+      readAllCollectionWithMeta("orders")
     ]);
+    const members = membersMeta.rows;
+    const wallets = walletsMeta.rows;
+    const recharges = rechargesMeta.rows;
+    const ledger = ledgerMeta.rows;
+    const orders = ordersMeta.rows;
     const allMembers = summarizeMembers(members, wallets, recharges, ledger, orders);
     const filtered = allMembers.filter((member) => {
       if (!keyword) return true;
@@ -3065,9 +3152,10 @@ async function listMembers(event) {
     const currentMonth = todayKey().slice(0, 7);
     const memberOpenids = new Set(allMembers.map((item) => item.openid).filter(Boolean));
     const memberIds = new Set(allMembers.map((item) => item.memberId).filter(Boolean));
+    const paidStatuses = new Set(["paid", "partial_refunded", "refunded", "paid_retained"]);
     const monthRecharge = (recharges || []).filter((row) => {
       const belongsToMember = memberOpenids.has(row._openid) || memberIds.has(row.memberId);
-      return belongsToMember && row.payStatus === "paid" && dateKey(row.paidAt || row.updatedAt).slice(0, 7) === currentMonth;
+      return belongsToMember && paidStatuses.has(String(row.payStatus || "").toLowerCase()) && dateKey(row.paidAt || row.updatedAt || row.createdAt).slice(0, 7) === currentMonth;
     }).reduce((sum, row) => sum + number(row.principalFen), 0) / 100;
     const paged = paginateArray(filtered, event);
     return {
@@ -3081,8 +3169,8 @@ async function listMembers(event) {
         matchedMembers: filtered.length
       },
       scope: {
-        limit: 1000,
-        limited: [members, wallets, recharges, ledger, orders].some((rows) => rows.length >= 1000)
+        limit: FINANCE_READ_LIMIT,
+        limited: [membersMeta, walletsMeta, rechargesMeta, ledgerMeta, ordersMeta].some((m) => m.truncated)
       }
     };
   });
@@ -3115,6 +3203,159 @@ async function listCustomers(event) {
       totalCustomers: customers.length,
       activeCustomers: customers.filter((item) => item.orders + item.reservations + item.signups > 0).length,
       totalSpend: customers.reduce((sum, item) => sum + item.spend, 0)
+    }
+  };
+}
+
+async function listWalletLedger(event = {}) {
+  const memberId = cleanText(event.memberId, 80);
+  const openid = cleanText(event.openid, 80);
+  const typeFilter = cleanText(event.type, 40).toLowerCase();
+  const keyword = cleanText(event.keyword, 80).toLowerCase();
+  const startDate = cleanText(event.startDate, 10);
+  const endDate = cleanText(event.endDate, 10);
+
+  const [ledgerMeta, membersMeta, walletsMeta] = await Promise.all([
+    readAllCollectionWithMeta("wallet_ledger"),
+    readAllCollectionWithMeta("members"),
+    readAllCollectionWithMeta("wallet_accounts")
+  ]);
+
+  const memberById = new Map();
+  const memberByOpenid = new Map();
+  (membersMeta.rows || []).forEach((m) => {
+    if (!m) return;
+    if (m._id) {
+      const prev = memberById.get(m._id);
+      if (!prev || m.status === "active") memberById.set(m._id, m);
+    }
+    if (m._openid) {
+      const prev = memberByOpenid.get(m._openid);
+      if (!prev || m.status === "active") memberByOpenid.set(m._openid, m);
+    }
+  });
+  const walletById = new Map();
+  (walletsMeta.rows || []).forEach((w) => {
+    if (w && w._id) walletById.set(w._id, w);
+  });
+
+  // 如传了 memberId，同时把该会员的 openid / walletId 纳入匹配，防止旧流水缺 memberId 漏查
+  let targetOpenid = openid;
+  let targetWalletId = "";
+  if (memberId) {
+    const m = memberById.get(memberId);
+    if (m && m._openid && !targetOpenid) targetOpenid = m._openid;
+  }
+  if (targetOpenid || memberId) {
+    const w = (walletsMeta.rows || []).find(
+      (item) => item && ((memberId && item.memberId === memberId) || (targetOpenid && item._openid === targetOpenid))
+    );
+    if (w && w._id) targetWalletId = w._id;
+  }
+
+  const enriched = (ledgerMeta.rows || [])
+    .slice()
+    .sort((a, b) => recordTimeRank(ledgerRecordTime(b)) - recordTimeRank(ledgerRecordTime(a)))
+    .map((entry) => {
+      const w = entry.walletId ? walletById.get(entry.walletId) : null;
+      const m = (entry.memberId && memberById.get(entry.memberId))
+        || (entry._openid && memberByOpenid.get(entry._openid))
+        || (w && w.memberId && memberById.get(w.memberId))
+        || (w && w._openid && memberByOpenid.get(w._openid))
+        || null;
+      const signedFen = ledgerSignedFen(entry);
+      const principalFen = Math.round(Number(entry.principalFen) || 0);
+      const bonusFen = Math.round(Number(entry.bonusFen) || 0);
+      const balanceAfterFen = entry.balanceAfterFen === undefined || entry.balanceAfterFen === null
+        ? null
+        : Math.round(Number(entry.balanceAfterFen) || 0);
+      const timeVal = ledgerRecordTime(entry);
+      return {
+        _id: entry._id || "",
+        memberId: entry.memberId || (m && m._id) || "",
+        openid: entry._openid || (m && m._openid) || "",
+        walletId: entry.walletId || "",
+        memberName: resolveMemberDisplayName(m) || "禾煦会员",
+        memberPhone: cleanText(m && m.phone, 30),
+        memberCardNo: cleanText(m && m.cardNo, 40),
+        type: entry.type || "",
+        typeLabel: ledgerTypeLabel(entry.type),
+        direction: signedFen >= 0 ? "credit" : "debit",
+        amountFen: signedFen,
+        amountYuan: Math.round(signedFen) / 100,
+        principalYuan: Math.round(principalFen) / 100,
+        bonusYuan: Math.round(bonusFen) / 100,
+        balanceAfterYuan: balanceAfterFen === null ? null : Math.round(balanceAfterFen) / 100,
+        orderNo: entry.orderNo || entry.reservationNo || entry.signupNo || entry.rechargeOrderNo || entry.requestId || "",
+        reason: cleanText(entry.reason, 200),
+        productSummary: cleanText(entry.productSummary, 160),
+        adminName: cleanText(entry.adminName, 60),
+        status: entry.status || "posted",
+        dateKey: dateKey(timeVal),
+        createdAt: timeVal
+      };
+    });
+
+  const filtered = enriched.filter((row) => {
+    if (memberId || targetOpenid || targetWalletId) {
+      const hit = (memberId && row.memberId === memberId)
+        || (targetOpenid && row.openid === targetOpenid)
+        || (targetWalletId && row.walletId === targetWalletId);
+      if (!hit) return false;
+    }
+    if (typeFilter && typeFilter !== "all") {
+      if (typeFilter === "recharge") {
+        if (!/recharge/i.test(row.type) || /refund/i.test(row.type)) return false;
+      } else if (typeFilter === "payment") {
+        if (!/payment/i.test(row.type)) return false;
+      } else if (typeFilter === "refund") {
+        if (!/refund/i.test(row.type)) return false;
+      } else if (typeFilter === "adjustment") {
+        if (row.type !== "balance_adjustment") return false;
+      } else if (String(row.type || "").toLowerCase() !== typeFilter) {
+        return false;
+      }
+    }
+    if (startDate && row.dateKey && row.dateKey < startDate) return false;
+    if (endDate && row.dateKey && row.dateKey > endDate) return false;
+    if (keyword) {
+      const hay = [
+        row.memberName,
+        row.memberPhone,
+        row.memberCardNo,
+        row.orderNo,
+        row.typeLabel,
+        row.reason,
+        row.productSummary,
+        row.adminName
+      ].join(" ").toLowerCase();
+      if (!hay.includes(keyword)) return false;
+    }
+    return true;
+  });
+
+  let totalCreditFen = 0;
+  let totalDebitFen = 0;
+  filtered.forEach((row) => {
+    if (row.status !== "posted") return;
+    if (row.amountFen > 0) totalCreditFen += row.amountFen;
+    else if (row.amountFen < 0) totalDebitFen += Math.abs(row.amountFen);
+  });
+
+  const paged = paginateArray(filtered, event);
+  return {
+    ok: true,
+    entries: paged.items,
+    page: paged.page,
+    summary: {
+      count: filtered.length,
+      totalCreditYuan: Math.round(totalCreditFen) / 100,
+      totalDebitYuan: Math.round(totalDebitFen) / 100,
+      netYuan: Math.round(totalCreditFen - totalDebitFen) / 100
+    },
+    dataScope: {
+      maxRows: FINANCE_READ_LIMIT,
+      truncated: Boolean(ledgerMeta.truncated || membersMeta.truncated)
     }
   };
 }
@@ -3988,29 +4229,41 @@ function splitWalletDebit(wallet, amountFen) {
 
 async function listAfterSales(event) {
   const status = cleanText(event.status, 30);
-  const keyword = cleanText(event.keyword, 80);
-  const orders = await readCollection("orders", { orderBy: "createdAt", limit: 1000 });
-  const items = orders.filter((order) => {
-    const afterSaleStatus = order.afterSaleStatus || order.afterSale && order.afterSale.status || "";
-    if (!afterSaleStatus && !/退款|售后|异常/.test(String(order.status || ""))) {
+  const keyword = cleanText(event.keyword, 80).toLowerCase();
+  const ordersMeta = await readAllCollectionWithMeta("orders");
+  const orders = (ordersMeta.rows || []).sort((a, b) => recordTimeRank(b.afterSaleUpdatedAt || b.updatedAt || b.createdAt) - recordTimeRank(a.afterSaleUpdatedAt || a.updatedAt || a.createdAt));
+  const candidateOrders = orders.filter((order) => {
+    const afterSaleStatus = order.afterSaleStatus || (order.afterSale && order.afterSale.status) || "";
+    if (!afterSaleStatus && !/退款|售后|异常/.test(String(order.status || "")) && !["refunded", "partial_refunded", "refunding"].includes(String(order.payStatus || "").toLowerCase())) {
       return false;
     }
     if (status && status !== "all" && afterSaleStatus !== status) {
       return false;
     }
-    if (!keyword) {
-      return true;
-    }
-    return [
-      order.orderNo,
-      order.consignee,
-      order.name,
-      order.phone,
-      afterSaleStatus,
-      order.afterSaleReason,
-      order.afterSaleNote
-    ].join(" ").includes(keyword);
+    return true;
   });
+  const memberLookup = await batchLookupMembers({
+    memberIds: candidateOrders.map((o) => o.memberId),
+    openids: candidateOrders.map((o) => o._openid)
+  });
+  const enriched = candidateOrders.map((o) => enrichOrderForAdmin(o, memberLookup));
+  const items = keyword
+    ? enriched.filter((order) => {
+      const afterSaleStatus = order.afterSaleStatus || (order.afterSale && order.afterSale.status) || "";
+      return [
+        order.orderNo,
+        order.transactionId,
+        order.consignee,
+        order.name,
+        order.memberName,
+        order.phone,
+        order.memberPhone,
+        afterSaleStatus,
+        order.afterSaleReason,
+        order.afterSaleNote
+      ].join(" ").toLowerCase().includes(keyword);
+    })
+    : enriched;
   const paged = paginateArray(items, event);
   return { ok: true, orders: paged.items, page: paged.page };
 }
@@ -4179,6 +4432,35 @@ async function removeGiftBoxPlan(event, caller) {
   return { ok: true };
 }
 
+async function requestAdminOrderRefund(order, refundAmountYuan, reason, caller) {
+  try {
+    const result = await cloud.callFunction({
+      name: "createPayment",
+      data: {
+        action: "refundOrder",
+        orderId: order._id,
+        orderNo: order.orderNo,
+        refundAmount: refundAmountYuan,
+        reason: reason || "管理后台售后退款",
+        operator: callerLabel(caller)
+      }
+    });
+    const body = result && result.result ? result.result : result;
+    if (!body || body.ok === false) {
+      return {
+        ok: false,
+        message: (body && body.message) || "订单原路退款调用失败"
+      };
+    }
+    return Object.assign({ ok: true }, body);
+  } catch (error) {
+    return {
+      ok: false,
+      message: (error && error.message) || "订单原路退款调用异常"
+    };
+  }
+}
+
 async function updateAfterSale(event, caller) {
   const order = await getOrder(event);
   if (!order) {
@@ -4192,43 +4474,116 @@ async function updateAfterSale(event, caller) {
   if (event.refundAmount !== undefined && event.refundAmount !== "" && !Number.isFinite(Number(event.refundAmount))) {
     return { ok: false, message: "退款金额必须是数字" };
   }
-  const refundAmount = Math.max(0, Number(event.refundAmount) || 0);
-  const orderTotal = Math.max(0, Number(order.total) || 0);
-  if (refundAmount > orderTotal) {
-    return { ok: false, message: "退款金额不能大于订单金额" };
-  }
+  const requestedAmount = Math.max(0, Math.round((Number(event.refundAmount) || 0) * 100) / 100);
+  const orderTotal = Math.max(0, Math.round((Number(order.total) || 0) * 100) / 100);
+  const alreadyRefunded = Math.max(0, Math.round((Number(order.refundAmount) || 0) * 100) / 100);
+  const remainingRefundable = Math.max(0, Math.round((orderTotal - alreadyRefunded) * 100) / 100);
   const afterSaleReason = cleanText(event.reason || event.afterSaleReason, 160);
   const afterSaleNote = cleanText(event.note || event.afterSaleNote, 300);
-  if (afterSaleStatus === "已退款" && refundAmount <= 0) {
-    return { ok: false, message: "标记已退款时需填写退款金额" };
-  }
+
   if (["已退款", "已拒绝"].includes(afterSaleStatus) && !afterSaleReason && !afterSaleNote) {
     return { ok: false, message: "退款或拒绝售后需填写处理原因" };
   }
-  await db.collection("orders").doc(order._id).update({
-    data: {
-      afterSaleStatus,
-      afterSaleReason,
-      afterSaleNote,
-      refundAmount,
-      afterSaleUpdatedBy: callerLabel(caller),
-      afterSaleUpdatedAt: db.serverDate(),
-      updatedAt: db.serverDate()
+
+  let refundResult = null;
+  let finalRefundAmount = alreadyRefunded;
+  const payMode = String(order.payMode || "").toLowerCase() || (order.transactionId ? "wechat" : "");
+  const payStatus = String(order.payStatus || "").toLowerCase();
+  const isOnlinePaid = (payMode === "wechat" || payMode === "balance") && ["paid", "partial_refunded", "refunding"].includes(payStatus);
+
+  const skipAutoRefund = event.skipAutoRefund === true || event.manualRecordOnly === true;
+
+  if (afterSaleStatus === "已退款") {
+    if (isOnlinePaid && remainingRefundable > 0 && !skipAutoRefund) {
+      // 前端传入的是「订单累计退款金额」或留空表示退清余款；换算为本次增量退款额
+      let thisRefund = remainingRefundable;
+      if (requestedAmount > 0) {
+        if (requestedAmount > orderTotal + 0.001) {
+          return { ok: false, message: "退款金额不能大于订单金额" };
+        }
+        if (requestedAmount <= alreadyRefunded + 0.001) {
+          thisRefund = 0;
+        } else {
+          thisRefund = Math.min(remainingRefundable, Math.round((requestedAmount - alreadyRefunded) * 100) / 100);
+        }
+      }
+      if (thisRefund > 0) {
+        refundResult = await requestAdminOrderRefund(order, thisRefund, afterSaleReason || afterSaleNote || "订单售后退款", caller);
+        if (!refundResult.ok) {
+          return {
+            ok: false,
+            message: refundResult.message || "原路退款失败，订单状态未变更"
+          };
+        }
+        finalRefundAmount = Number(refundResult.refundAmount ?? Math.round((alreadyRefunded + thisRefund) * 100) / 100);
+      } else {
+        finalRefundAmount = alreadyRefunded;
+      }
+    } else if (payStatus === "refunded" || remainingRefundable <= 0) {
+      finalRefundAmount = alreadyRefunded > 0 ? alreadyRefunded : orderTotal;
+    } else {
+      // 线下/手动订单，或显式勾选仅登记状态：直接记录退款金额与退款时间
+      if (requestedAmount <= 0) {
+        return { ok: false, message: "标记已退款时需填写退款金额" };
+      }
+      if (requestedAmount > orderTotal) {
+        return { ok: false, message: "退款金额不能大于订单金额" };
+      }
+      finalRefundAmount = requestedAmount;
     }
-  });
+  } else {
+    if (requestedAmount > orderTotal) {
+      return { ok: false, message: "退款金额不能大于订单金额" };
+    }
+    finalRefundAmount = requestedAmount > 0 ? requestedAmount : alreadyRefunded;
+  }
+
+  const updateData = {
+    afterSaleStatus,
+    afterSaleReason,
+    afterSaleNote,
+    refundAmount: finalRefundAmount,
+    afterSaleUpdatedBy: callerLabel(caller),
+    afterSaleUpdatedAt: db.serverDate(),
+    updatedAt: db.serverDate()
+  };
+  if (afterSaleStatus === "已退款" && !refundResult && !order.refundedAt) {
+    updateData.refundedAt = db.serverDate();
+    if (finalRefundAmount >= orderTotal && orderTotal > 0) {
+      updateData.status = "已退款";
+      if (payStatus === "paid" || payStatus === "manual") {
+        updateData.payStatus = "refunded";
+      }
+    }
+  }
+
+  await db.collection("orders").doc(order._id).update({ data: updateData });
   await writeAdminAuditLog(caller, "updateAfterSale", {
     orderNo: order.orderNo,
     afterSaleStatus,
-    refundAmount,
+    refundAmount: finalRefundAmount,
+    thisRefundAmount: refundResult ? refundResult.lastRefundAmount : requestedAmount,
+    refundChannel: refundResult ? refundResult.refundChannel : (payMode || "manual"),
+    refundId: refundResult ? (refundResult.refundId || refundResult.refundLedgerId || "") : "",
     afterSaleReason,
     changes: auditDiff(order, {
       afterSaleStatus,
       afterSaleReason,
       afterSaleNote,
-      refundAmount
+      refundAmount: finalRefundAmount
     }, ["afterSaleStatus", "afterSaleReason", "afterSaleNote", "refundAmount"])
   });
-  return { ok: true };
+
+  let message = "售后记录已更新";
+  if (refundResult) {
+    const channelLabel = refundResult.refundChannel === "balance" ? "会员储值余额（按原比例退回本金与赠送金）" : "顾客微信账户";
+    message = `已原路退款 ¥${Number(refundResult.lastRefundAmount || finalRefundAmount).toFixed(2)} 至${channelLabel}`;
+  }
+  return {
+    ok: true,
+    message,
+    refundResult
+  };
 }
 
 function normalizeIdentity(event = {}) {
@@ -4301,8 +4656,9 @@ async function writeAdminAuditLog(caller, action, detail) {
   await db.collection("admin_audit_logs").add({
     data: {
       action,
-      adminOpenid: maskOpenid(caller.openid),
-      adminUid: caller.uid ? maskOpenid(caller.uid) : "",
+      adminUsername: cleanText(caller.username, 60),
+      adminOpenid: cleanText(caller.openid, 80),
+      adminUid: cleanText(caller.uid, 80),
       detail: safeDetail,
       detailText,
       createdAt: db.serverDate()
@@ -5355,6 +5711,11 @@ exports.main = async (event = {}, context = {}) => {
       await writeExportAuditLog(caller, event, action, "充值记录", response.page);
       return response;
     }
+    if (action === "listWalletLedger") {
+      const response = await listWalletLedger(event);
+      await writeExportAuditLog(caller, event, action, "会员余额明细", response.page);
+      return response;
+    }
     if (action === "deleteCustomerData") {
       return await deleteCustomerData(event, caller);
     }
@@ -5502,7 +5863,9 @@ exports.main = async (event = {}, context = {}) => {
         giftBoxPlans: giftBoxPlansMeta.rows,
         overrides: overridesMeta.rows,
         startMonth: cleanText(event.startMonth, 12),
-        endMonth: cleanText(event.endMonth, 12)
+        endMonth: cleanText(event.endMonth, 12),
+        startDate: cleanText(event.startDate, 12),
+        endDate: cleanText(event.endDate, 12)
       });
       report.dataScope = {
         maxRows: FINANCE_READ_LIMIT,
@@ -5522,7 +5885,8 @@ exports.main = async (event = {}, context = {}) => {
         teaProductsMeta,
         drinksMeta,
         giftBoxPlansMeta,
-        overridesMeta
+        overridesMeta,
+        monthMetaRes
       ] = await Promise.all([
         getSettings(),
         readAllCollectionWithMeta("members"),
@@ -5533,7 +5897,8 @@ exports.main = async (event = {}, context = {}) => {
         readAllCollectionWithMeta("tea_products"),
         readAllCollectionWithMeta("drinks"),
         readAllCollectionWithMeta("gift_box_plans"),
-        readAllCollectionWithMeta("finance_overrides")
+        readAllCollectionWithMeta("finance_overrides"),
+        readAllCollectionWithMeta("finance_month_meta")
       ]);
       const truncatedCollections = [
         ["members", membersMeta],
@@ -5546,6 +5911,67 @@ exports.main = async (event = {}, context = {}) => {
       const feeRate = event.wechatFeeRatePercent !== undefined && event.wechatFeeRatePercent !== ""
         ? Number(event.wechatFeeRatePercent)
         : Number((settingsRes && settingsRes.settings && settingsRes.settings.wechatFeeRatePercent) ?? 0.54);
+      const effectiveFeeRate = Number.isFinite(feeRate) ? feeRate : 0.54;
+      const reqMonth = cleanText(event.month, 12);
+      const reqStartDate = cleanText(event.startDate, 12);
+      const reqDateField = cleanText(event.dateField, 20) || "settlement";
+      const openingMonthKey = reqMonth || (/^\d{4}-\d{2}-01$/.test(reqStartDate) ? reqStartDate.slice(0, 7) : "");
+
+      // 优先用本次显式传入的上月结存；否则按「当月已保存结存 → 自动滚存上月期末 → 0」读取
+      const metaByMonth = new Map();
+      (monthMetaRes.rows || []).forEach((item) => {
+        if (item && item.month) metaByMonth.set(String(item.month), item);
+      });
+      let openingBalanceYuan = 0;
+      let openingBalanceSource = "zero";
+      if (event.openingBalanceYuan !== undefined && event.openingBalanceYuan !== null && event.openingBalanceYuan !== "" && event.useStoredOpening === false) {
+        openingBalanceYuan = Number(event.openingBalanceYuan) || 0;
+        openingBalanceSource = "manual";
+      } else if (openingMonthKey && metaByMonth.has(openingMonthKey) && Number.isFinite(Number(metaByMonth.get(openingMonthKey).openingBalanceYuan))) {
+        openingBalanceYuan = Number(metaByMonth.get(openingMonthKey).openingBalanceYuan);
+        openingBalanceSource = "saved";
+      } else if (openingMonthKey && /^\d{4}-\d{2}$/.test(openingMonthKey)) {
+        // 自动向前最多回溯 12 个月，从最近一次保存结存滚存到本月
+        const [ty, tm] = openingMonthKey.split("-").map(Number);
+        const chainMonths = [];
+        let cy = ty;
+        let cm = tm;
+        let anchorOpening = null;
+        for (let step = 0; step < 12; step += 1) {
+          cm -= 1;
+          if (cm < 1) { cm = 12; cy -= 1; }
+          const mk = `${cy}-${String(cm).padStart(2, "0")}`;
+          chainMonths.unshift(mk);
+          if (metaByMonth.has(mk) && Number.isFinite(Number(metaByMonth.get(mk).openingBalanceYuan))) {
+            anchorOpening = Number(metaByMonth.get(mk).openingBalanceYuan);
+            break;
+          }
+        }
+        if (anchorOpening !== null) {
+          let running = anchorOpening;
+          for (const mk of chainMonths) {
+            const prevRep = buildWechatCashbookReport({
+              members: membersMeta.rows,
+              recharges: rechargesMeta.rows,
+              orders: ordersMeta.rows,
+              reservations: reservationsMeta.rows,
+              signups: signupsMeta.rows,
+              teaProducts: teaProductsMeta.rows,
+              drinks: drinksMeta.rows,
+              giftBoxPlans: giftBoxPlansMeta.rows,
+              overrides: overridesMeta.rows,
+              month: mk,
+              dateField: reqDateField,
+              openingBalanceYuan: running,
+              wechatFeeRatePercent: effectiveFeeRate
+            });
+            running = prevRep.summary.closingBalanceYuan;
+          }
+          openingBalanceYuan = running;
+          openingBalanceSource = "chained";
+        }
+      }
+
       const report = buildWechatCashbookReport({
         members: membersMeta.rows,
         recharges: rechargesMeta.rows,
@@ -5556,19 +5982,142 @@ exports.main = async (event = {}, context = {}) => {
         drinks: drinksMeta.rows,
         giftBoxPlans: giftBoxPlansMeta.rows,
         overrides: overridesMeta.rows,
-        month: cleanText(event.month, 12),
+        month: reqMonth,
         startDate: cleanText(event.startDate, 12),
         endDate: cleanText(event.endDate, 12),
-        dateField: cleanText(event.dateField, 20) || "settlement",
-        openingBalanceYuan: Number(event.openingBalanceYuan) || 0,
-        wechatFeeRatePercent: Number.isFinite(feeRate) ? feeRate : 0.54
+        dateField: reqDateField,
+        openingBalanceYuan,
+        wechatFeeRatePercent: effectiveFeeRate
       });
+      report.openingBalanceSource = openingBalanceSource;
       report.dataScope = {
         maxRows: FINANCE_READ_LIMIT,
         truncated: truncatedCollections.length > 0,
         truncatedCollections
       };
       return { ok: true, report };
+    }
+    if (action === "saveCashbookOpeningBalance") {
+      const month = cleanText(event.month, 12);
+      if (!/^\d{4}-\d{2}$/.test(month)) {
+        return { ok: false, message: "月份格式须为 YYYY-MM" };
+      }
+      const val = Number(event.openingBalanceYuan);
+      if (!Number.isFinite(val)) {
+        return { ok: false, message: "请输入有效的期初结存金额" };
+      }
+      const rounded = Math.round(val * 100) / 100;
+      await upsertRecord("finance_month_meta", "month", month, {
+        month,
+        openingBalanceYuan: rounded,
+        updatedBy: callerLabel(caller)
+      });
+      await writeAdminAuditLog(caller, "saveCashbookOpeningBalance", {
+        month,
+        openingBalanceYuan: rounded
+      });
+      return { ok: true, month, openingBalanceYuan: rounded };
+    }
+    if (action === "getFinanceOverview") {
+      const [
+        settingsRes,
+        membersMeta,
+        walletsMeta,
+        rechargesMeta,
+        ledgerMeta,
+        ordersMeta,
+        reservationsMeta,
+        signupsMeta,
+        teaProductsMeta,
+        drinksMeta,
+        giftBoxPlansMeta,
+        overridesMeta
+      ] = await Promise.all([
+        getSettings(),
+        readAllCollectionWithMeta("members"),
+        readAllCollectionWithMeta("wallet_accounts"),
+        readAllCollectionWithMeta("recharge_orders"),
+        readAllCollectionWithMeta("wallet_ledger"),
+        readAllCollectionWithMeta("orders"),
+        readAllCollectionWithMeta("reservations"),
+        readAllCollectionWithMeta("event_signups"),
+        readAllCollectionWithMeta("tea_products"),
+        readAllCollectionWithMeta("drinks"),
+        readAllCollectionWithMeta("gift_box_plans"),
+        readAllCollectionWithMeta("finance_overrides")
+      ]);
+      const truncatedCollections = [
+        ["members", membersMeta],
+        ["wallet_accounts", walletsMeta],
+        ["recharge_orders", rechargesMeta],
+        ["wallet_ledger", ledgerMeta],
+        ["orders", ordersMeta],
+        ["reservations", reservationsMeta],
+        ["event_signups", signupsMeta],
+        ["finance_overrides", overridesMeta]
+      ].filter(([, meta]) => meta.truncated).map(([name]) => name);
+      const feeRate = Number((settingsRes && settingsRes.settings && settingsRes.settings.wechatFeeRatePercent) ?? 0.54);
+      const overview = buildMonthlyReconciliationSummary({
+        members: membersMeta.rows,
+        wallets: walletsMeta.rows,
+        recharges: rechargesMeta.rows,
+        ledger: ledgerMeta.rows,
+        orders: ordersMeta.rows,
+        reservations: reservationsMeta.rows,
+        signups: signupsMeta.rows,
+        teaProducts: teaProductsMeta.rows,
+        drinks: drinksMeta.rows,
+        giftBoxPlans: giftBoxPlansMeta.rows,
+        overrides: overridesMeta.rows,
+        month: cleanText(event.month, 12),
+        wechatFeeRatePercent: Number.isFinite(feeRate) ? feeRate : 0.54
+      });
+      overview.dataScope = {
+        maxRows: FINANCE_READ_LIMIT,
+        truncated: truncatedCollections.length > 0,
+        truncatedCollections
+      };
+      return { ok: true, overview };
+    }
+    if (action === "batchSaveFinanceOverrides") {
+      const items = Array.isArray(event.items) ? event.items : [];
+      if (!items.length) {
+        return { ok: false, message: "没有可批量保存的校准项" };
+      }
+      if (items.length > 500) {
+        return { ok: false, message: "单次批量校准最多支持 500 条" };
+      }
+      const parseOptYuan = (v) => {
+        if (v === undefined || v === null || v === "") return null;
+        const n = Number(v);
+        return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+      };
+      const parseOptSigned = (v) => {
+        if (v === undefined || v === null || v === "") return null;
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+      };
+      let savedCount = 0;
+      for (const raw of items) {
+        if (!raw || typeof raw !== "object") continue;
+        const key = cleanText(raw.key, 120);
+        if (!key) continue;
+        const hasField = (f) => Object.prototype.hasOwnProperty.call(raw, f);
+        const patch = { key, updatedBy: callerLabel(caller) };
+        if (hasField("settlementDate")) patch.settlementDate = cleanText(raw.settlementDate, 12);
+        if (hasField("settlementMonth")) patch.settlementMonth = cleanText(raw.settlementMonth, 12);
+        if (hasField("incomeYuan")) patch.incomeYuan = parseOptYuan(raw.incomeYuan);
+        if (hasField("expenseYuan")) patch.expenseYuan = parseOptYuan(raw.expenseYuan);
+        if (hasField("feeYuan")) patch.feeYuan = parseOptSigned(raw.feeYuan);
+        if (hasField("remark")) patch.remark = cleanText(raw.remark, 60);
+        await upsertRecord("finance_overrides", "key", key, patch);
+        savedCount += 1;
+      }
+      await writeAdminAuditLog(caller, "batchSaveFinanceOverrides", {
+        source: cleanText(event.source, 40) || "wechat_bill_import",
+        savedCount
+      });
+      return { ok: true, savedCount };
     }
     if (action === "saveFinanceOverride") {
       const data = event.data && typeof event.data === "object" ? event.data : event;

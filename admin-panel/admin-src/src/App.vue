@@ -33,6 +33,7 @@ import {
   X
 } from "@lucide/vue";
 import { exportMemberFinanceXlsx, exportWechatCashbookXlsx } from "./financeExport";
+import { parseWechatBillCsv, reconcileWechatBill } from "./wechatBillReconcile";
 
 const CONFIG = {
   // 新小程序云环境（wx47e7cc7143682291）
@@ -379,11 +380,11 @@ const ORDER_QUEUE_OPTIONS = [
   { value: "all", label: "全部" }
 ];
 
-/** 各业务线默认待办状态（与 manageOperations.todoStatusesForBiz 对齐） */
+/** 各业务线默认待办状态（与 manageOperations.todoStatusesForBiz 对齐；堂饮在线付即完成，不进待办） */
 function todoStatusesForBiz(bizType = "") {
-  if (bizType === "dinein") return ["已付款", "制作中", "待确认"];
+  if (bizType === "dinein") return ["待确认", "制作中"];
   if (bizType === "retail") return ["待发货", "待自提"];
-  return ["待支付", "待确认", "已付款", "制作中", "待发货", "待自提"];
+  return ["待支付", "待确认", "制作中", "待发货", "待自提"];
 }
 
 function orderQueueHint() {
@@ -583,11 +584,187 @@ const EXPRESS_COMPANY_OPTIONS = [
   { code: "DBL", label: "德邦快递" },
   { code: "HTKY", label: "百世快递" }
 ];
+/** 企微快捷录单号（手机端直达 ?quickShip=<orderNo>） */
+const quickShip = reactive({
+  open: false,
+  pendingOrderNo: "",
+  orderNo: "",
+  loading: false,
+  submitting: false,
+  error: "",
+  notice: "",
+  order: null,
+  trackingCompany: "SF",
+  trackingNo: ""
+});
+
+function readQuickShipParam() {
+  try {
+    return String(new URLSearchParams(window.location.search).get("quickShip") || "").trim().slice(0, 64);
+  } catch (error) {
+    return "";
+  }
+}
+
+function clearQuickShipParam() {
+  try {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("quickShip")) {
+      url.searchParams.delete("quickShip");
+      window.history.replaceState({}, "", url.pathname + url.search + url.hash);
+    }
+  } catch (error) {
+    // ignore
+  }
+}
+
+function guessExpressCompany(rawTrackingNo) {
+  const code = String(rawTrackingNo || "").replace(/\s+/g, "").toUpperCase();
+  if (!code) return "";
+  if (/^SF\d+/.test(code)) return "SF";
+  if (/^JT\d+/.test(code)) return "JTSD";
+  if (/^YT\d+/.test(code)) return "YTO";
+  if (/^JD[A-Z0-9]+/.test(code)) return "JD";
+  if (/^DPK\d+/.test(code)) return "DBL";
+  if (/^77\d{11,}$/.test(code)) return "STO";
+  if (/^(73|75|78)\d{11,}$/.test(code)) return "ZTO";
+  if (/^(43|46)\d{11,}$/.test(code)) return "YD";
+  if (/^(10|11|12|97|98)\d{11}$/.test(code)) return "EMS";
+  return "";
+}
+
+function onQuickShipTrackingInput() {
+  const cleaned = String(quickShip.trackingNo || "").replace(/\s+/g, "");
+  if (cleaned !== quickShip.trackingNo) {
+    quickShip.trackingNo = cleaned;
+  }
+  const guessed = guessExpressCompany(cleaned);
+  if (guessed) {
+    quickShip.trackingCompany = guessed;
+  }
+}
+
+async function fetchQuickShipOrder(orderNo) {
+  const result = await callFunction("manageOperations", {
+    action: "listOrders",
+    keyword: orderNo,
+    queue: "all",
+    page: 1,
+    pageSize: 10
+  });
+  const list = Array.isArray(result && result.orders) ? result.orders : [];
+  return list.find((item) => item && item.orderNo === orderNo) || list[0] || null;
+}
+
+async function openQuickShipModal(orderNo) {
+  const target = String(orderNo || "").trim();
+  if (!target) return;
+  quickShip.open = true;
+  quickShip.orderNo = target;
+  quickShip.pendingOrderNo = "";
+  quickShip.loading = true;
+  quickShip.error = "";
+  quickShip.notice = "";
+  quickShip.order = null;
+  try {
+    const order = await fetchQuickShipOrder(target);
+    if (!order) {
+      quickShip.error = `未找到订单 ${target}，请确认订单号或进入后台查看。`;
+      return;
+    }
+    quickShip.order = order;
+    quickShip.trackingCompany = order.trackingCompanyCode || order.trackingCompany || "SF";
+    quickShip.trackingNo = order.trackingNo || "";
+  } catch (error) {
+    quickShip.error = (error && error.message) || "读取订单失败，请重试";
+  } finally {
+    quickShip.loading = false;
+  }
+}
+
+async function submitQuickShip() {
+  const order = quickShip.order;
+  if (!order || quickShip.submitting) return;
+  const trackingNo = String(quickShip.trackingNo || "").replace(/\s+/g, "");
+  const trackingCompany = String(quickShip.trackingCompany || "").trim();
+  if (!trackingCompany) {
+    quickShip.error = "请选择快递公司";
+    return;
+  }
+  if (!trackingNo) {
+    quickShip.error = "请填写快递单号";
+    return;
+  }
+  quickShip.submitting = true;
+  quickShip.error = "";
+  quickShip.notice = "";
+  try {
+    const shipResult = await callFunction("manageOperations", {
+      action: "markShipped",
+      orderId: order._id,
+      orderNo: order.orderNo,
+      trackingCompany,
+      trackingNo
+    });
+    const refreshed = await fetchQuickShipOrder(order.orderNo);
+    if (refreshed) quickShip.order = refreshed;
+    const wxOk = Boolean(shipResult && shipResult.wxShipping && shipResult.wxShipping.ok);
+    const wxMsg = shipResult && shipResult.wxShipping && shipResult.wxShipping.message;
+    quickShip.notice = wxOk
+      ? (wxMsg || "已标记发货并同步微信，订单已进入结算周期。")
+      : (wxMsg || "订单已标记发货，但微信同步未成功，请点下方重试。");
+    showToast(wxOk ? "已发货并同步微信" : "已发货，微信同步待重试");
+    if (state.activeTab === "orders") await loadOrders();
+    await refreshSummary();
+  } catch (error) {
+    quickShip.error = (error && error.message) || "标记发货失败，请重试";
+  } finally {
+    quickShip.submitting = false;
+  }
+}
+
+async function retryQuickShipWx() {
+  const order = quickShip.order;
+  if (!order || quickShip.submitting) return;
+  quickShip.submitting = true;
+  quickShip.error = "";
+  quickShip.notice = "";
+  try {
+    const retryResult = await callFunction("manageOperations", {
+      action: "retryWxShipping",
+      orderId: order._id,
+      orderNo: order.orderNo
+    });
+    const refreshed = await fetchQuickShipOrder(order.orderNo);
+    if (refreshed) quickShip.order = refreshed;
+    quickShip.notice = (retryResult && retryResult.message) || "微信发货同步已完成";
+    showToast(quickShip.notice);
+  } catch (error) {
+    quickShip.error = (error && error.message) || "微信发货同步失败，请稍后重试";
+  } finally {
+    quickShip.submitting = false;
+  }
+}
+
+async function closeQuickShipModal(goToOrder = false) {
+  const targetOrderNo = quickShip.orderNo;
+  quickShip.open = false;
+  quickShip.error = "";
+  quickShip.notice = "";
+  clearQuickShipParam();
+  if (goToOrder && targetOrderNo && canAccessTab("orders")) {
+    state.activeTab = "orders";
+    filters.orderQueue = "all";
+    filters.orderKeyword = targetOrderNo;
+    await loadOrders();
+  }
+}
 const afterSaleForm = reactive({
   status: "审核中",
   refundAmount: 0,
   reason: "",
-  note: ""
+  note: "",
+  skipAutoRefund: false
 });
 const inventoryForm = reactive({
   collection: "tea_products",
@@ -922,10 +1099,50 @@ function selectRecharge(row) {
 }
 
 function rechargeMemberLabel(row) {
-  if (row.memberName) {
-    return row.memberPhone ? `${row.memberName}（${maskPhone(row.memberPhone)}）` : row.memberName;
-  }
-  return maskOpenid(row._openid) || "访客";
+  const name = String(row?.memberName || "").trim();
+  const phone = maskPhone(row?.memberPhone || "");
+  if (name && phone) return `${name}（${phone}）`;
+  if (name) return name;
+  if (phone) return phone;
+  if (row?.memberCardNo) return row.memberCardNo;
+  return maskOpenid(row?._openid) || "访客";
+}
+
+function orderPayModeLabel(order = {}) {
+  const mode = String(order.payMode || "").toLowerCase();
+  if (mode === "wechat") return "微信支付";
+  if (mode === "balance") return "会员余额";
+  if (mode === "manual") return "线下/免支付";
+  if (order.transactionId) return "微信支付";
+  return "未指定";
+}
+
+function orderPayStatusLabel(order = {}) {
+  const ps = String(order.payStatus || "").toLowerCase();
+  const map = {
+    paid: "已支付",
+    partial_refunded: "部分退款",
+    refunded: "已退款",
+    refunding: "退款中",
+    refunding_pending: "退款处理中",
+    paid_retained: "已支付（不退）",
+    pending: "待支付",
+    manual: "免支付·待确认",
+    expired: "已超时",
+    failed: "支付失败",
+    cancelled: "已取消"
+  };
+  return map[ps] || order.payStatus || "-";
+}
+
+function formatOrderItemsCsv(order = {}) {
+  const items = Array.isArray(order.items) ? order.items : [];
+  if (!items.length) return "";
+  return items.map((item) => {
+    const qty = Math.max(1, Number(item.quantity) || 1);
+    const unit = item.options && item.options.unit ? `(${item.options.unit})` : "";
+    return `${item.name || "商品"}${unit}x${qty}`;
+  }).join("；");
 }
 
 function rechargeAmountYuan(row) {
@@ -1983,9 +2200,8 @@ function buildWorkflowSteps(tab) {
     if (filters.orderQueue === "todo") {
       if (filters.orderBizType === "dinein") {
         return [
-          workflowStep("已付款", countWhere(state.orders, (item) => hasStatus(item, [/^已付款$/])), "堂饮待交付", "warn"),
-          workflowStep("制作中", countWhere(state.orders, (item) => hasStatus(item, [/制作中/])), "制作中", "warn"),
-          workflowStep("待确认", countWhere(state.orders, (item) => hasStatus(item, [/待确认/])), "免支付待确认", "focus")
+          workflowStep("待确认", countWhere(state.orders, (item) => hasStatus(item, [/待确认/])), "免支付待确认", "focus"),
+          workflowStep("制作中", countWhere(state.orders, (item) => hasStatus(item, [/制作中/])), "历史制作中", "warn")
         ];
       }
       if (filters.orderBizType === "retail") {
@@ -1996,17 +2212,16 @@ function buildWorkflowSteps(tab) {
       }
       return [
         workflowStep("待支付", countWhere(state.orders, (item) => hasStatus(item, [/待支付/])), "跟进支付", "warn"),
-        workflowStep("堂饮待办", countWhere(state.orders, (item) => hasStatus(item, [/已付款|制作中|待确认/])), "店内交付", "warn"),
+        workflowStep("堂饮待办", countWhere(state.orders, (item) => hasStatus(item, [/制作中|待确认/])), "历史待确认", "neutral"),
         workflowStep("商城待办", countWhere(state.orders, (item) => hasStatus(item, [/待发货|待自提/])), "发货/自提", "focus")
       ];
     }
     return [
-      workflowStep("已付款", countWhere(state.orders, (item) => hasStatus(item, [/已付款|制作中/])), "堂饮已付（口头交付即可）", "warn"),
       workflowStep("待确认", countWhere(state.orders, (item) => hasStatus(item, [/待确认/])), "历史免支付单（如有）", "warn"),
       workflowStep("待支付", countWhere(state.orders, (item) => hasStatus(item, [/待支付/])), "需跟进支付或取消", "warn"),
       workflowStep("待履约", countWhere(state.orders, (item) => hasStatus(item, [/待发货|待自提/])), "发货/自提动作", "focus"),
       workflowStep("已发货", countWhere(state.orders, (item) => hasStatus(item, [/已发货/])), "等待完成", "good"),
-      workflowStep("已完成", countWhere(state.orders, (item) => hasStatus(item, [/已完成/])), "已闭环", "good"),
+      workflowStep("已完成", countWhere(state.orders, (item) => hasStatus(item, [/已完成/])), "已闭环（含堂饮）", "good"),
       workflowStep("售后关联", countWhere(state.orders, (item) => hasStatus(item, [/售后/]) || hasStatus(item, [/申请|审核|退款|拒绝|关闭|处理中/], "afterSaleStatus")), "需核对退款状态", "warn")
     ];
   }
@@ -3005,7 +3220,7 @@ function customerSignal(customer) {
     return { title: "暂无用户", detail: "选择用户后显示最近互动和运营判断。" };
   }
   const activity = customer.recentActivity || [];
-  const pending = activity.find((item) => /待支付|已付款|制作中|待发货|待自提|待确认|申请售后|审核中/.test(String(item.status || "")));
+  const pending = activity.find((item) => /待支付|制作中|待发货|待自提|待确认|申请售后|审核中/.test(String(item.status || "")));
   if (pending) {
     return { title: "需要跟进", detail: `${pending.title || "最近互动"} 处于「${pending.status}」状态。` };
   }
@@ -3726,6 +3941,10 @@ async function enterDashboard() {
   }
   await loadActiveTab();
   if (state.activeTab !== "dashboard") await refreshSummary();
+  const quickOrderNo = quickShip.pendingOrderNo || readQuickShipParam();
+  if (quickOrderNo && canAccessTab("orders")) {
+    await openQuickShipModal(quickOrderNo);
+  }
 }
 
 function closeNav() {
@@ -3780,17 +3999,60 @@ function shiftMonthKey(monthKey, deltaMonths) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
+function monthDateRange(monthKey) {
+  const mk = String(monthKey || currentMonthKey());
+  const [y, m] = mk.split("-").map(Number);
+  const lastDay = new Date(y, m, 0).getDate();
+  return {
+    startDate: `${y}-${String(m).padStart(2, "0")}-01`,
+    endDate: `${y}-${String(m).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`
+  };
+}
+
+function shiftDateKey(dateStr, deltaDays) {
+  const [y, m, d] = String(dateStr || localDateKey()).split("-").map(Number);
+  const dt = new Date(y, (m || 1) - 1, (d || 1) + deltaDays);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+}
+
+const initialCurrentMonthRange = monthDateRange(currentMonthKey());
+
 const financeState = reactive({
-  subTab: "members",
-  memberStartMonth: shiftMonthKey(currentMonthKey(), -3),
-  memberEndMonth: currentMonthKey(),
+  subTab: "overview",
+  overviewMonth: currentMonthKey(),
+  overviewReport: null,
+  memberStartDate: initialCurrentMonthRange.startDate,
+  memberEndDate: initialCurrentMonthRange.endDate,
   memberKeyword: "",
+  memberExpanded: {},
   memberReport: null,
-  cashbookMonth: currentMonthKey(),
+  cashbookStartDate: initialCurrentMonthRange.startDate,
+  cashbookEndDate: initialCurrentMonthRange.endDate,
   cashbookDateField: "settlement",
   cashbookOpeningBalance: "0",
+  cashbookOpeningSource: "zero",
+  cashbookOpeningSaving: false,
+  cashbookKeyword: "",
+  cashbookFilter: "all",
   cashbookReport: null,
+  ledgerMemberId: "",
+  ledgerMemberLabel: "",
+  ledgerType: "all",
+  ledgerKeyword: "",
+  ledgerStartDate: "",
+  ledgerEndDate: "",
+  ledgerEntries: [],
+  ledgerSummary: { count: 0, totalCreditYuan: 0, totalDebitYuan: 0, netYuan: 0 },
+  ledgerPage: { page: 1, pageSize: 30, total: 0, pageCount: 1 },
   exporting: false
+});
+
+const billReconcileModal = reactive({
+  open: false,
+  applying: false,
+  fileName: "",
+  error: "",
+  result: null
 });
 
 const financeOverrideModal = reactive({
@@ -3829,11 +4091,26 @@ function financeNumText(val) {
   return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0$/, "");
 }
 
+function memberFinanceRowKey(member) {
+  return member?.memberId || member?.openid || String(member?.memberNo || "");
+}
+
+function toggleMemberFinanceDetail(member) {
+  const key = memberFinanceRowKey(member);
+  if (!key) return;
+  financeState.memberExpanded[key] = !financeState.memberExpanded[key];
+}
+
+function isMemberFinanceExpanded(member) {
+  return Boolean(financeState.memberExpanded[memberFinanceRowKey(member)]);
+}
+
 const filteredFinanceMembers = computed(() => {
   const report = financeState.memberReport;
   if (!report || !Array.isArray(report.members)) return [];
   const kw = String(financeState.memberKeyword || "").trim().toLowerCase();
   const months = report.months || [];
+  const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
   return report.members
     .filter((member) => {
       if (!kw) return true;
@@ -3846,13 +4123,57 @@ const filteredFinanceMembers = computed(() => {
       });
     })
     .map((member) => {
-      let rowSpan = 1;
+      let rechargePrincipal = 0;
+      let actualCredit = 0;
+      let consumptionTotal = 0;
+      let teaCostTotal = 0;
+      let boxCostTotal = 0;
+      let missingCostCount = 0;
+      let diffCount = 0;
+      let diffMax = 0;
+      const recharges = [];
+      const consumptions = [];
+      let endBalance = null;
       months.forEach((m) => {
         const md = member.months && member.months[m];
         if (!md) return;
-        rowSpan = Math.max(rowSpan, (md.recharges || []).length, (md.consumptions || []).length, 1);
+        (md.recharges || []).forEach((rc) => {
+          rechargePrincipal = round2(rechargePrincipal + (Number(rc.rechargePrincipal) || 0));
+          actualCredit = round2(actualCredit + (Number(rc.actualCredit) || 0));
+          recharges.push({ ...rc, month: m });
+        });
+        (md.consumptions || []).forEach((cs) => {
+          consumptionTotal = round2(consumptionTotal + (Number(cs.amount) || 0));
+          if (cs.teaCostYuan !== null && cs.teaCostYuan !== undefined) {
+            teaCostTotal = round2(teaCostTotal + (Number(cs.teaCostYuan) || 0));
+          }
+          if (cs.boxCostYuan !== null && cs.boxCostYuan !== undefined) {
+            boxCostTotal = round2(boxCostTotal + (Number(cs.boxCostYuan) || 0));
+          }
+          if (cs.costSource === "missing") missingCostCount += 1;
+          consumptions.push({ ...cs, month: m });
+        });
+        if (md.endBalance) endBalance = md.endBalance;
+        if (Math.abs(Number(md.reconciliationDiff) || 0) >= 0.01) {
+          diffCount += 1;
+          diffMax = Number(md.reconciliationDiff);
+        }
       });
-      return { member, rowSpan, subIndices: Array.from({ length: rowSpan }, (_, i) => i) };
+      return {
+        member,
+        rechargePrincipal,
+        actualCredit,
+        consumptionTotal,
+        teaCostTotal,
+        boxCostTotal,
+        missingCostCount,
+        diffCount,
+        diffMax,
+        recharges,
+        consumptions,
+        endBalance,
+        hasActivity: recharges.length > 0 || consumptions.length > 0
+      };
     });
 });
 
@@ -3939,57 +4260,283 @@ const displayedMemberFinanceReport = computed(() => {
   };
 });
 
+const filteredCashbookRows = computed(() => {
+  const report = financeState.cashbookReport;
+  if (!report || !Array.isArray(report.rows)) return [];
+  const filter = financeState.cashbookFilter || "all";
+  const kw = String(financeState.cashbookKeyword || "").trim().toLowerCase();
+  return report.rows.filter((row) => {
+    if (filter === "recharge" && row.sourceType !== "recharge") return false;
+    if (filter === "order" && row.sourceType !== "order") return false;
+    if (filter === "reservation_signup" && !["reservation", "signup"].includes(row.sourceType)) return false;
+    if (filter === "refund" && row.sourceType !== "refund") return false;
+    if (filter === "frozen" && !row.isPotentialFrozen) return false;
+    if (filter === "missing_cost" && row.costSource !== "missing") return false;
+    if (kw) {
+      const hay = [
+        row.orderNo,
+        row.transactionId,
+        row.customerName,
+        row.customerPhone,
+        row.summary,
+        row.productSummary,
+        row.bizLabel,
+        row.remark
+      ].join(" ").toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+});
+
+async function loadFinanceOverview() {
+  await withLoading("生成月度总账勾稽", async () => {
+    const result = await callFunction("manageOperations", {
+      action: "getFinanceOverview",
+      month: financeState.overviewMonth
+    });
+    financeState.overviewReport = result.overview || null;
+  });
+}
+
 async function loadMemberFinanceReport() {
   await withLoading("生成会员信息表", async () => {
     const result = await callFunction("manageOperations", {
       action: "getMemberFinanceReport",
-      startMonth: financeState.memberStartMonth,
-      endMonth: financeState.memberEndMonth
+      startDate: financeState.memberStartDate,
+      endDate: financeState.memberEndDate
     });
     financeState.memberReport = result.report || null;
   });
 }
 
-async function loadWechatCashbookReport() {
+async function loadWechatCashbookReport(options = {}) {
+  const useStoredOpening = options.useStoredOpening !== false;
   await withLoading("生成微信小程序出纳日记账", async () => {
-    const result = await callFunction("manageOperations", {
+    const payload = {
       action: "getWechatCashbookReport",
-      month: financeState.cashbookMonth,
+      startDate: financeState.cashbookStartDate,
+      endDate: financeState.cashbookEndDate,
       dateField: financeState.cashbookDateField,
-      openingBalanceYuan: Number(financeState.cashbookOpeningBalance) || 0
-    });
+      useStoredOpening
+    };
+    if (!useStoredOpening) {
+      payload.openingBalanceYuan = Number(financeState.cashbookOpeningBalance) || 0;
+    }
+    const result = await callFunction("manageOperations", payload);
     financeState.cashbookReport = result.report || null;
+    if (result.report) {
+      financeState.cashbookOpeningBalance = String(result.report.openingBalanceYuan ?? 0);
+      financeState.cashbookOpeningSource = result.report.openingBalanceSource || "zero";
+    }
   });
 }
 
+async function saveCashbookOpeningBalance() {
+  const val = Number(financeState.cashbookOpeningBalance);
+  if (!Number.isFinite(val)) {
+    showToast("请输入有效的期初结存金额");
+    return;
+  }
+  const monthKey = String(financeState.cashbookStartDate || "").slice(0, 7) || currentMonthKey();
+  financeState.cashbookOpeningSaving = true;
+  try {
+    await callFunction("manageOperations", {
+      action: "saveCashbookOpeningBalance",
+      month: monthKey,
+      openingBalanceYuan: val
+    });
+    showToast(`已保存 ${monthKey} 期初结存 ¥${money(val)}`);
+    await loadWechatCashbookReport({ useStoredOpening: true });
+  } catch (error) {
+    showToast(error.message || "保存期初结存失败");
+  } finally {
+    financeState.cashbookOpeningSaving = false;
+  }
+}
+
+async function loadWalletLedger(resetPage = false) {
+  if (resetPage) financeState.ledgerPage.page = 1;
+  await withLoading("读取会员余额全量流水", async () => {
+    const result = await callFunction("manageOperations", {
+      action: "listWalletLedger",
+      memberId: financeState.ledgerMemberId,
+      type: financeState.ledgerType,
+      keyword: financeState.ledgerKeyword,
+      startDate: financeState.ledgerStartDate,
+      endDate: financeState.ledgerEndDate,
+      page: financeState.ledgerPage.page,
+      pageSize: financeState.ledgerPage.pageSize
+    });
+    financeState.ledgerEntries = result.entries || [];
+    financeState.ledgerSummary = result.summary || { count: 0, totalCreditYuan: 0, totalDebitYuan: 0, netYuan: 0 };
+    if (result.page) {
+      Object.assign(financeState.ledgerPage, result.page);
+    }
+  });
+}
+
+async function changeLedgerPage(delta) {
+  const next = Math.max(1, Math.min(financeState.ledgerPage.pageCount || 1, (financeState.ledgerPage.page || 1) + delta));
+  if (next === financeState.ledgerPage.page) return;
+  financeState.ledgerPage.page = next;
+  await loadWalletLedger(false);
+}
+
+async function openMemberFullLedger(member) {
+  if (!member) return;
+  closeDrawer("customer");
+  financeState.ledgerMemberId = member.memberId || "";
+  financeState.ledgerMemberLabel = `${member.name || "会员"}${member.phone ? `（${member.phone}）` : ""}`;
+  financeState.ledgerType = "all";
+  financeState.ledgerKeyword = "";
+  financeState.subTab = "ledger";
+  state.activeTab = "finance";
+  await loadWalletLedger(true);
+}
+
+async function clearLedgerMemberFilter() {
+  financeState.ledgerMemberId = "";
+  financeState.ledgerMemberLabel = "";
+  await loadWalletLedger(true);
+}
+
+function openBillReconcileModal() {
+  billReconcileModal.open = true;
+  billReconcileModal.applying = false;
+  billReconcileModal.fileName = "";
+  billReconcileModal.error = "";
+  billReconcileModal.result = null;
+}
+
+function closeBillReconcileModal() {
+  billReconcileModal.open = false;
+}
+
+async function handleBillCsvFile(event) {
+  const file = event?.target?.files?.[0];
+  if (event?.target) event.target.value = "";
+  if (!file) return;
+  billReconcileModal.fileName = file.name;
+  billReconcileModal.error = "";
+  billReconcileModal.result = null;
+  try {
+    if (!financeState.cashbookReport) {
+      await loadWechatCashbookReport({ useStoredOpening: true });
+    }
+    const text = await file.text();
+    const parsed = parseWechatBillCsv(text);
+    billReconcileModal.result = reconcileWechatBill(parsed, (financeState.cashbookReport && financeState.cashbookReport.rows) || []);
+  } catch (error) {
+    billReconcileModal.error = error.message || "微信账单 CSV 解析失败";
+  }
+}
+
+async function applyBillReconcilePatches() {
+  const patches = billReconcileModal.result?.patches || [];
+  if (!patches.length) {
+    showToast("没有需要回填的差异项");
+    return;
+  }
+  billReconcileModal.applying = true;
+  try {
+    const res = await callFunction("manageOperations", {
+      action: "batchSaveFinanceOverrides",
+      source: billReconcileModal.result?.billType || "wechat_bill_import",
+      items: patches
+    });
+    showToast(`已批量回填 ${res.savedCount || patches.length} 笔真实到账日与手续费`);
+    billReconcileModal.open = false;
+    await loadWechatCashbookReport({ useStoredOpening: true });
+  } catch (error) {
+    showToast(error.message || "批量回填失败");
+  } finally {
+    billReconcileModal.applying = false;
+  }
+}
+
+async function jumpToMemberDiff(diffItem) {
+  if (!diffItem) return;
+  const range = monthDateRange(diffItem.month || financeState.overviewMonth);
+  financeState.subTab = "members";
+  financeState.memberStartDate = range.startDate;
+  financeState.memberEndDate = range.endDate;
+  financeState.memberKeyword = diffItem.phone || diffItem.name || "";
+  await loadMemberFinanceReport();
+}
+
+async function jumpToCashbookFilter(filterKey, monthKey) {
+  financeState.subTab = "cashbook";
+  if (monthKey) {
+    const range = monthDateRange(monthKey);
+    financeState.cashbookStartDate = range.startDate;
+    financeState.cashbookEndDate = range.endDate;
+  }
+  financeState.cashbookFilter = filterKey || "all";
+  await loadWechatCashbookReport({ useStoredOpening: true });
+}
+
 async function loadFinance() {
-  if (financeState.subTab === "cashbook") {
-    await loadWechatCashbookReport();
+  if (financeState.subTab === "overview") {
+    await loadFinanceOverview();
+  } else if (financeState.subTab === "cashbook") {
+    await loadWechatCashbookReport({ useStoredOpening: true });
+  } else if (financeState.subTab === "ledger") {
+    await loadWalletLedger(false);
   } else {
     await loadMemberFinanceReport();
   }
 }
 
 async function switchFinanceSubTab(tab) {
-  if (!["members", "cashbook"].includes(tab) || financeState.subTab === tab) return;
+  if (!["overview", "members", "cashbook", "ledger"].includes(tab) || financeState.subTab === tab) return;
   financeState.subTab = tab;
   await loadFinance();
 }
 
 async function applyMemberFinancePreset(preset) {
-  const cur = currentMonthKey();
+  const today = localDateKey();
+  const curMonth = currentMonthKey();
   const avail = (financeState.memberReport && financeState.memberReport.availableMonths) || [];
   if (preset === "current") {
-    financeState.memberStartMonth = cur;
-    financeState.memberEndMonth = cur;
-  } else if (preset === "recent3") {
-    financeState.memberStartMonth = shiftMonthKey(cur, -2);
-    financeState.memberEndMonth = cur;
+    const r = monthDateRange(curMonth);
+    financeState.memberStartDate = r.startDate;
+    financeState.memberEndDate = r.endDate;
+  } else if (preset === "prev") {
+    const r = monthDateRange(shiftMonthKey(curMonth, -1));
+    financeState.memberStartDate = r.startDate;
+    financeState.memberEndDate = r.endDate;
+  } else if (preset === "last30") {
+    financeState.memberStartDate = shiftDateKey(today, -29);
+    financeState.memberEndDate = today;
   } else if (preset === "all") {
-    financeState.memberStartMonth = avail.length ? avail[0] : `${cur.slice(0, 4)}-01`;
-    financeState.memberEndMonth = avail.length ? avail[avail.length - 1] : cur;
+    const firstMonth = avail.length ? avail[0] : `${curMonth.slice(0, 4)}-01`;
+    const lastMonth = avail.length ? avail[avail.length - 1] : curMonth;
+    financeState.memberStartDate = monthDateRange(firstMonth).startDate;
+    financeState.memberEndDate = monthDateRange(lastMonth).endDate;
   }
   await loadMemberFinanceReport();
+}
+
+async function applyCashbookDatePreset(preset) {
+  const today = localDateKey();
+  const curMonth = currentMonthKey();
+  if (preset === "current") {
+    const r = monthDateRange(curMonth);
+    financeState.cashbookStartDate = r.startDate;
+    financeState.cashbookEndDate = r.endDate;
+  } else if (preset === "prev") {
+    const r = monthDateRange(shiftMonthKey(curMonth, -1));
+    financeState.cashbookStartDate = r.startDate;
+    financeState.cashbookEndDate = r.endDate;
+  } else if (preset === "last30") {
+    financeState.cashbookStartDate = shiftDateKey(today, -29);
+    financeState.cashbookEndDate = today;
+  } else if (preset === "last90") {
+    financeState.cashbookStartDate = shiftDateKey(today, -89);
+    financeState.cashbookEndDate = today;
+  }
+  await loadWechatCashbookReport({ useStoredOpening: true });
 }
 
 function openFinanceOverrideModal(kind, item, extra = {}) {
@@ -4070,10 +4617,35 @@ async function saveFinanceOverrideForm() {
 async function exportCurrentFinanceXlsx() {
   financeState.exporting = true;
   try {
-    if (financeState.subTab === "cashbook") {
-      if (!financeState.cashbookReport) await loadWechatCashbookReport();
-      await exportWechatCashbookXlsx(financeState.cashbookReport);
-      showToast("已导出微信小程序出纳日记账 (.xlsx)");
+    if (financeState.subTab === "cashbook" || financeState.subTab === "overview") {
+      if (financeState.subTab === "overview") {
+        const range = monthDateRange(financeState.overviewMonth);
+        financeState.cashbookStartDate = range.startDate;
+        financeState.cashbookEndDate = range.endDate;
+      }
+      const needReloadCashbook =
+        !financeState.cashbookReport ||
+        financeState.cashbookReport.startDate !== financeState.cashbookStartDate ||
+        financeState.cashbookReport.endDate !== financeState.cashbookEndDate;
+      if (needReloadCashbook) {
+        await loadWechatCashbookReport({ useStoredOpening: true });
+      }
+      const targetMonth = String(financeState.cashbookStartDate || "").slice(0, 7) || financeState.overviewMonth;
+      const isSingleFullMonth =
+        financeState.cashbookStartDate === monthDateRange(targetMonth).startDate &&
+        financeState.cashbookEndDate === monthDateRange(targetMonth).endDate;
+      let overviewForExport = null;
+      if (isSingleFullMonth) {
+        if (!financeState.overviewReport || financeState.overviewReport.month !== targetMonth) {
+          const res = await callFunction("manageOperations", { action: "getFinanceOverview", month: targetMonth }).catch(() => null);
+          if (res && res.overview) financeState.overviewReport = res.overview;
+        }
+        overviewForExport = financeState.overviewReport;
+      }
+      await exportWechatCashbookXlsx(financeState.cashbookReport, overviewForExport);
+      showToast(isSingleFullMonth ? "已导出微信小程序出纳日记账与月度勾稽 (.xlsx)" : "已导出所选日期区间的出纳日记账 (.xlsx)");
+    } else if (financeState.subTab === "ledger") {
+      await exportWalletLedger();
     } else {
       if (!financeState.memberReport) await loadMemberFinanceReport();
       await exportMemberFinanceXlsx(displayedMemberFinanceReport.value || financeState.memberReport);
@@ -4797,7 +5369,8 @@ function fillAfterSaleForm(order) {
     status: order?.afterSaleStatus || "审核中",
     refundAmount: Number(order?.refundAmount || 0),
     reason: order?.afterSaleReason || "",
-    note: order?.afterSaleNote || ""
+    note: order?.afterSaleNote || "",
+    skipAutoRefund: false
   });
 }
 
@@ -4807,21 +5380,39 @@ async function saveAfterSale(order) {
     showToast("请选择有效售后状态");
     return;
   }
-  if (Number(afterSaleForm.refundAmount || 0) > Number(order.total || 0)) {
+  const refundAmount = Number(afterSaleForm.refundAmount || 0);
+  if (refundAmount > Number(order.total || 0)) {
     showToast("退款金额不能大于订单金额");
     return;
   }
-  await withLoading("保存售后", async () => {
-    await callFunction("manageOperations", {
+  const payMode = String(order.payMode || "").toLowerCase();
+  const willTriggerRefund = afterSaleForm.status === "已退款"
+    && !afterSaleForm.skipAutoRefund
+    && ["wechat", "balance"].includes(payMode)
+    && ["paid", "partial_refunded"].includes(order.payStatus)
+    && refundAmount > Number(order.refundAmount || 0) + 0.001;
+  if (willTriggerRefund) {
+    const channelLabel = payMode === "balance" ? "会员余额" : "微信支付";
+    const delta = Math.max(0, refundAmount - Number(order.refundAmount || 0));
+    const confirmed = await confirmRisk(
+      "确认发起原路退款",
+      `将通过【${channelLabel}】向顾客原路退款 ¥${delta.toFixed(2)}（订单累计退款 ¥${refundAmount.toFixed(2)}）。若你已在微信商户平台手动退过款，请取消并勾选「仅登记状态」。`,
+      "确认原路退款"
+    );
+    if (!confirmed) return;
+  }
+  await withLoading(willTriggerRefund ? "正在发起原路退款" : "保存售后", async () => {
+    const result = await callFunction("manageOperations", {
       action: "updateAfterSale",
       orderId: order._id,
       orderNo: order.orderNo,
       afterSaleStatus: afterSaleForm.status,
-      refundAmount: Number(afterSaleForm.refundAmount || 0),
+      refundAmount,
       reason: afterSaleForm.reason,
-      note: afterSaleForm.note
+      note: afterSaleForm.note,
+      skipAutoRefund: afterSaleForm.skipAutoRefund === true
     });
-    showToast("售后状态已保存");
+    showToast((result && result.message) || "售后状态已保存");
     await loadAfterSales();
   });
 }
@@ -5551,17 +6142,93 @@ async function exportOrders() {
     if (!rows) return;
     downloadCsv(csvFilename("orders"), [
       { label: "订单号", value: (item) => item.orderNo || item._id },
+      { label: "微信支付单号", value: (item) => item.transactionId || "" },
       { label: "业务线", value: (item) => orderBizLabel(item) },
       { label: "履约方式", value: (item) => orderFulfillmentLabel(item) },
       { label: "桌号", value: (item) => item.tableNo || "" },
       { label: "状态", value: (item) => item.status || "" },
-      { label: "支付", value: (item) => item.payStatus || "" },
-      { label: "金额", value: (item) => money(item.total) },
-      { label: "客户", value: (item) => item.name || item.contactName || item.consignee || "" },
-      { label: "手机号", value: (item) => item.phone || item.mobile || "" },
-      { label: "创建时间", value: (item) => formatDate(item.createdAt) }
+      { label: "支付方式", value: (item) => orderPayModeLabel(item) },
+      { label: "支付状态", value: (item) => orderPayStatusLabel(item) },
+      { label: "商品原价", value: (item) => money(item.subtotal ?? item.total) },
+      { label: "会员折扣", value: (item) => money(item.memberDiscount || 0) },
+      { label: "优惠券抵扣", value: (item) => money(item.couponDiscount || 0) },
+      { label: "线上运费", value: (item) => money(item.shippingFee || 0) },
+      { label: "实付金额", value: (item) => money(item.total) },
+      { label: "已退金额", value: (item) => money(item.refundAmount || 0) },
+      { label: "商品明细", value: (item) => formatOrderItemsCsv(item) },
+      { label: "客户姓名", value: (item) => item.consignee || item.memberName || item.name || item.contactName || "" },
+      { label: "手机号", value: (item) => item.phone || item.memberPhone || item.mobile || "" },
+      { label: "会员卡号", value: (item) => item.memberCardNo || "" },
+      { label: "微信发货同步", value: (item) => wxShippingStatusText(item) },
+      { label: "下单时间", value: (item) => formatDate(item.createdAt) },
+      { label: "支付时间", value: (item) => formatDate(item.paidAt) }
     ], rows);
     showToast(`已导出 ${numberText(rows.length)} 条订单`);
+  });
+}
+
+async function exportRecharges() {
+  await withLoading("导出充值记录", async () => {
+    const rows = await fetchExportRows({
+      action: "listRecharges",
+      rowsKey: "recharges",
+      label: "充值记录",
+      payload: {
+        status: filters.rechargeStatus,
+        keyword: filters.rechargeKeyword
+      }
+    });
+    if (!rows) return;
+    downloadCsv(csvFilename("recharges"), [
+      { label: "充值单号", value: (item) => item.orderNo || item.rechargeNo || item._id },
+      { label: "微信支付单号", value: (item) => item.transactionId || "" },
+      { label: "会员姓名", value: (item) => item.memberName || "" },
+      { label: "手机号", value: (item) => item.memberPhone || "" },
+      { label: "会员卡号", value: (item) => item.memberCardNo || "" },
+      { label: "充值方案", value: (item) => item.planTitle || "" },
+      { label: "充值本金(元)", value: (item) => money((item.principalFen || 0) / 100) },
+      { label: "赠送金额(元)", value: (item) => money((item.bonusFen || 0) / 100) },
+      { label: "实付金额(元)", value: (item) => money(rechargeAmountYuan(item)) },
+      { label: "支付方式", value: (item) => rechargePayLabel(item) },
+      { label: "状态", value: (item) => rechargeStatusLabel(item).text },
+      { label: "微信发货同步", value: (item) => rechargeShippingLabel(item).text },
+      { label: "支付时间", value: (item) => formatDate(item.paidAt) },
+      { label: "创建时间", value: (item) => formatDate(item.createdAt) }
+    ], rows);
+    showToast(`已导出 ${numberText(rows.length)} 条充值记录`);
+  });
+}
+
+async function exportWalletLedger() {
+  await withLoading("导出会员余额流水", async () => {
+    const rows = await fetchExportRows({
+      action: "listWalletLedger",
+      rowsKey: "entries",
+      label: "会员余额明细",
+      payload: {
+        memberId: financeState.ledgerMemberId,
+        type: financeState.ledgerType,
+        keyword: financeState.ledgerKeyword,
+        startDate: financeState.ledgerStartDate,
+        endDate: financeState.ledgerEndDate
+      }
+    });
+    if (!rows) return;
+    downloadCsv(csvFilename("wallet-ledger"), [
+      { label: "时间", value: (item) => formatDate(item.createdAt) },
+      { label: "会员姓名", value: (item) => item.memberName || "" },
+      { label: "手机号", value: (item) => item.memberPhone || "" },
+      { label: "会员卡号", value: (item) => item.memberCardNo || "" },
+      { label: "变动类型", value: (item) => item.typeLabel || item.type || "" },
+      { label: "变动金额(元)", value: (item) => money(item.amountYuan) },
+      { label: "本金变动(元)", value: (item) => money(item.principalYuan) },
+      { label: "赠送变动(元)", value: (item) => money(item.bonusYuan) },
+      { label: "变动后余额(元)", value: (item) => item.balanceAfterYuan == null ? "" : money(item.balanceAfterYuan) },
+      { label: "关联单号", value: (item) => item.orderNo || "" },
+      { label: "说明/商品", value: (item) => item.productSummary || item.reason || "" },
+      { label: "操作人", value: (item) => item.adminName || "" }
+    ], rows);
+    showToast(`已导出 ${numberText(rows.length)} 条会员余额流水`);
   });
 }
 
@@ -6676,6 +7343,7 @@ function setupRuntimeGuards() {
 
 onMounted(async () => {
   try {
+    quickShip.pendingOrderNo = readQuickShipParam();
     setupRuntimeGuards();
     setupOrderBroadcastRuntime();
     loadSavedViews();
@@ -6715,6 +7383,7 @@ onBeforeUnmount(() => {
       <form class="login-card" @submit.prevent="signIn">
         <span class="section-kicker">经营后台</span>
         <h2>管理员登录</h2>
+        <p v-if="quickShip.pendingOrderNo" class="quick-ship-login-hint">登录后自动打开订单 {{ quickShip.pendingOrderNo }} 快捷录单号</p>
         <label>
           <span>账号</span>
           <input v-model="loginForm.username" autocomplete="username" required>
@@ -7833,7 +8502,7 @@ onBeforeUnmount(() => {
                 <option value="">全部状态</option>
                 <option>待支付</option><option>已付款</option><option>制作中</option><option>待确认</option><option>待发货</option><option>待自提</option><option>已发货</option><option>已完成</option><option>已取消</option>
               </select>
-              <input v-model="filters.orderKeyword" class="line-input" aria-label="搜索订单" placeholder="订单号 / 姓名 / 手机 / 桌号" @keydown.enter="resetPageAndLoad('orders', loadOrders)">
+              <input v-model="filters.orderKeyword" class="line-input" aria-label="搜索订单" placeholder="订单号 / 微信单号 / 姓名 / 手机 / 桌号" @keydown.enter="resetPageAndLoad('orders', loadOrders)">
               <button class="secondary-action small" type="button" @click="resetPageAndLoad('orders', loadOrders)">搜索</button>
               <button v-if="hasPermission('export.read')" class="secondary-action small" type="button" @click="exportOrders">{{ exportScopeLabel }}</button>
             </div>
@@ -7849,7 +8518,7 @@ onBeforeUnmount(() => {
                   <em>¥{{ money(order.total) }}</em>
                 </strong>
                 <span class="record-meta">
-                  <span>{{ orderFulfillmentLabel(order) }}{{ order.tableNo ? ` · 桌${order.tableNo}` : '' }} · {{ orderContactLabel(order) }} · {{ formatDate(order.createdAt) }}</span>
+                  <span>{{ orderPayModeLabel(order) }} · {{ orderFulfillmentLabel(order) }}{{ order.tableNo ? ` · 桌${order.tableNo}` : '' }} · {{ orderContactLabel(order) }} · {{ formatDate(order.createdAt) }}</span>
                   <i :class="['record-status', statusTone(order.status)]">{{ order.status }}</i>
                 </span>
               </button>
@@ -7867,13 +8536,22 @@ onBeforeUnmount(() => {
             <div class="panel-title"><h2>订单详情</h2><span :class="['status-pill', statusTone(selectedOrder.status)]">{{ selectedOrder.status }}</span><button class="ghost-button icon-action" type="button" aria-label="关闭" @click="closeDrawer('order')">×</button></div>
             <DetailRow label="订单号" :value="selectedOrder.orderNo || selectedOrder._id" />
             <DetailRow label="业务线" :value="orderBizLabel(selectedOrder)" />
-            <DetailRow label="金额" :value="`¥${money(selectedOrder.total)}`" />
-            <DetailRow label="支付" :value="selectedOrder.payMode === 'manual' ? (selectedOrder.payStatus === 'manual' ? '免支付·待确认' : (selectedOrder.payStatus || '免支付')) : (selectedOrder.payStatus || '-')" />
+            <DetailRow label="实付金额" :value="`¥${money(selectedOrder.total)}`" />
+            <DetailRow
+              v-if="selectedOrder.subtotal || selectedOrder.memberDiscount || selectedOrder.couponDiscount"
+              label="价格拆解"
+              :value="`原价 ¥${money(selectedOrder.subtotal ?? selectedOrder.total)}${selectedOrder.memberDiscount ? ` · 会员减 ¥${money(selectedOrder.memberDiscount)}` : ''}${selectedOrder.couponDiscount ? ` · 券减 ¥${money(selectedOrder.couponDiscount)}` : ''}`"
+            />
+            <DetailRow label="支付方式" :value="`${orderPayModeLabel(selectedOrder)} · ${orderPayStatusLabel(selectedOrder)}`" />
+            <DetailRow v-if="selectedOrder.transactionId" label="微信支付单号" :value="selectedOrder.transactionId" />
+            <DetailRow v-if="selectedOrder.paidAt" label="支付时间" :value="formatDate(selectedOrder.paidAt)" />
+            <DetailRow v-if="selectedOrder.refundAmount" label="已退金额" :value="`¥${money(selectedOrder.refundAmount)}${selectedOrder.refundedAt ? `（${formatDate(selectedOrder.refundedAt)}）` : ''}`" />
             <DetailRow label="履约" :value="orderFulfillmentLabel(selectedOrder)" />
             <DetailRow label="桌号" :value="selectedOrder.tableNo || '—'" />
             <DetailRow label="运费" :value="selectedOrder.deliveryMethod === 'shipping' ? ((selectedOrder.freightCollect || selectedOrder.shippingPayMode === 'collect') ? '快递到付（签收付快递员）' : (`在线 ¥${money(selectedOrder.shippingFee)}`)) : '—'" />
-            <DetailRow label="客户" :value="selectedOrder.consignee || selectedOrder.name || selectedOrder.contactName || '-'" />
-            <DetailRow label="电话" :value="selectedOrder.phone || selectedOrder.mobile || '-'" />
+            <DetailRow label="客户" :value="selectedOrder.consignee || selectedOrder.memberName || selectedOrder.name || selectedOrder.contactName || '-'" />
+            <DetailRow label="电话" :value="selectedOrder.phone || selectedOrder.memberPhone || selectedOrder.mobile || '-'" />
+            <DetailRow v-if="selectedOrder.memberCardNo" label="会员卡号" :value="selectedOrder.memberCardNo" />
             <DetailRow label="地址/备注" :value="selectedOrder.address || selectedOrder.pickupNote || selectedOrder.remark || '-'" />
             <DetailRow label="创建时间" :value="formatDate(selectedOrder.createdAt)" />
             <div class="line-items" v-if="selectedOrder.items?.length">
@@ -7965,6 +8643,7 @@ onBeforeUnmount(() => {
             <div class="panel-title"><h2>售后处理</h2><span :class="['status-pill', statusTone(selectedAfterSale.afterSaleStatus || '未处理')]">{{ selectedAfterSale.afterSaleStatus || "未处理" }}</span><button class="ghost-button icon-action" type="button" aria-label="关闭" @click="closeDrawer('afterSale')">×</button></div>
             <DetailRow label="订单号" :value="selectedAfterSale.orderNo || selectedAfterSale._id" />
             <DetailRow label="金额" :value="`¥${money(selectedAfterSale.total)}`" />
+            <DetailRow label="支付方式 / 状态" :value="`${selectedAfterSale.payMode === 'balance' ? '会员余额' : (selectedAfterSale.payMode === 'wechat' ? '微信支付' : (selectedAfterSale.payMode || '-'))} · ${selectedAfterSale.payStatus === 'refunded' ? '已全额退款' : (selectedAfterSale.payStatus === 'partial_refunded' ? '已部分退款' : (selectedAfterSale.payStatus === 'paid' ? '已支付' : (selectedAfterSale.payStatus || '-')))}`" />
             <DetailRow label="客户" :value="maskName(selectedAfterSale.name || selectedAfterSale.contactName || selectedAfterSale.consignee) || '-'" />
             <div class="record-timeline" v-if="orderTimeline(selectedAfterSale).length">
               <h3>售后时间线</h3>
@@ -7977,7 +8656,11 @@ onBeforeUnmount(() => {
             </div>
             <form class="editor-grid" @submit.prevent="saveAfterSale(selectedAfterSale)">
               <label><span>售后状态</span><select v-model="afterSaleForm.status"><option>申请售后</option><option>审核中</option><option>已退款</option><option>已拒绝</option><option>已关闭</option></select></label>
-              <label><span>退款金额</span><input v-model.number="afterSaleForm.refundAmount" type="number" min="0"></label>
+              <label><span>退款金额（元）</span><input v-model.number="afterSaleForm.refundAmount" type="number" min="0" step="0.01"></label>
+              <label v-if="afterSaleForm.status === '已退款' && ['wechat', 'balance'].includes(String(selectedAfterSale.payMode || '').toLowerCase()) && ['paid', 'partial_refunded'].includes(selectedAfterSale.payStatus)" class="wide switch">
+                <input v-model="afterSaleForm.skipAutoRefund" type="checkbox">
+                <span>仅登记状态（已在微信商户平台/线下手动退过款，不再重复发起退款）</span>
+              </label>
               <label class="wide"><span>售后原因</span><input v-model="afterSaleForm.reason" placeholder="如用户申请退款、商品异常"></label>
               <label class="wide"><span>处理备注</span><textarea v-model="afterSaleForm.note" rows="4"></textarea></label>
               <div class="drawer-actions wide">
@@ -8344,9 +9027,10 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div v-else class="privacy-note">暂无充值或消费记录。</div>
-            <div class="privacy-note">会员联系方式默认脱敏展示。扣减 / 增加余额会写入会员余额明细与审计日志，支持对账。</div>
+            <div class="privacy-note">扣减 / 增加余额会写入会员余额明细与审计日志，支持财务全量流水对账。</div>
             <div class="action-row">
               <button v-if="hasPermission('customers.write')" class="primary-action" type="button" @click="adjustMemberBalance">余额调整</button>
+              <button class="secondary-action" type="button" @click="openMemberFullLedger(selectedCustomer)">查看全部流水</button>
               <button v-if="hasPermission('export.read')" class="secondary-action" type="button" @click="exportCustomerData(selectedCustomer)">导出会员数据</button>
               <button v-if="hasPermission('privacy.delete')" class="danger-action" type="button" @click="deleteCustomerData(selectedCustomer)">删除个人数据</button>
             </div>
@@ -8371,7 +9055,9 @@ onBeforeUnmount(() => {
                 <option value="failed">失败</option>
                 <option value="exception">异常</option>
               </select>
-              <input v-model="filters.rechargeKeyword" class="line-input" aria-label="搜索充值记录" placeholder="单号、方案或微信单号" @keydown.enter="resetPageAndLoad('recharges', loadRecharges)">
+              <input v-model="filters.rechargeKeyword" class="line-input" aria-label="搜索充值记录" placeholder="单号、微信单号、方案、会员姓名或手机号" @keydown.enter="resetPageAndLoad('recharges', loadRecharges)">
+              <button class="secondary-action small" type="button" @click="resetPageAndLoad('recharges', loadRecharges)">搜索</button>
+              <button v-if="hasPermission('export.read')" class="secondary-action small" type="button" @click="exportRecharges">{{ exportScopeLabel }}</button>
             </div>
             <div class="record-list">
               <button v-for="row in state.recharges" :key="row._id" type="button" class="record-row" @click="selectRecharge(row)">
@@ -8467,6 +9153,13 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 role="tab"
+                :aria-selected="financeState.subTab === 'overview'"
+                :class="['order-biz-tab', { active: financeState.subTab === 'overview' }]"
+                @click="switchFinanceSubTab('overview')"
+              >月度总勾稽</button>
+              <button
+                type="button"
+                role="tab"
                 :aria-selected="financeState.subTab === 'members'"
                 :class="['order-biz-tab', { active: financeState.subTab === 'members' }]"
                 @click="switchFinanceSubTab('members')"
@@ -8478,52 +9171,231 @@ onBeforeUnmount(() => {
                 :class="['order-biz-tab', { active: financeState.subTab === 'cashbook' }]"
                 @click="switchFinanceSubTab('cashbook')"
               >出纳日记账（微信小程序）</button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="financeState.subTab === 'ledger'"
+                :class="['order-biz-tab', { active: financeState.subTab === 'ledger' }]"
+                @click="switchFinanceSubTab('ledger')"
+              >钱包全量流水</button>
             </div>
 
-            <div v-if="financeState.subTab === 'members'" class="finance-controls">
+            <div v-if="financeState.subTab === 'overview'" class="finance-controls">
               <label class="finance-inline-field">
-                <span>起始月</span>
-                <input v-model="financeState.memberStartMonth" type="month" @change="loadMemberFinanceReport">
+                <span>对账月份</span>
+                <input v-model="financeState.overviewMonth" type="month" @change="loadFinanceOverview">
               </label>
-              <label class="finance-inline-field">
-                <span>结束月</span>
-                <input v-model="financeState.memberEndMonth" type="month" @change="loadMemberFinanceReport">
-              </label>
-              <button type="button" class="ghost-button small" @click="applyMemberFinancePreset('current')">本月</button>
-              <button type="button" class="ghost-button small" @click="applyMemberFinancePreset('recent3')">近3个月</button>
-              <button type="button" class="ghost-button small" @click="applyMemberFinancePreset('all')">全部历史</button>
-              <input v-model="financeState.memberKeyword" class="line-input finance-search" placeholder="筛选会员名 / 产品">
-              <button type="button" class="ghost-button small" @click="loadMemberFinanceReport">刷新</button>
+              <button type="button" class="ghost-button small" @click="loadFinanceOverview">刷新</button>
               <button type="button" class="primary-action small" :disabled="financeState.exporting" @click="exportCurrentFinanceXlsx">
-                <Download :size="14" /> {{ financeState.exporting ? '导出中…' : '导出 Excel (.xlsx)' }}
+                <Download :size="14" /> {{ financeState.exporting ? '导出中…' : '导出月度出纳+勾稽 (.xlsx)' }}
               </button>
             </div>
 
-            <div v-else class="finance-controls">
-              <label class="finance-inline-field">
-                <span>月份</span>
-                <input v-model="financeState.cashbookMonth" type="month" @change="loadWechatCashbookReport">
-              </label>
-              <label class="finance-inline-field">
-                <span>口径</span>
-                <select v-model="financeState.cashbookDateField" @change="loadWechatCashbookReport">
-                  <option value="settlement">按预计到账日（T+2 / T+10）</option>
-                  <option value="paid">按支付日期（对微信账单）</option>
+            <div v-else-if="financeState.subTab === 'members'" class="finance-controls-stack">
+              <div class="finance-controls">
+                <label class="finance-inline-field">
+                  <span>开始日期</span>
+                  <input v-model="financeState.memberStartDate" type="date" @change="loadMemberFinanceReport">
+                </label>
+                <label class="finance-inline-field">
+                  <span>结束日期</span>
+                  <input v-model="financeState.memberEndDate" type="date" @change="loadMemberFinanceReport">
+                </label>
+                <div class="finance-preset-group">
+                  <button type="button" class="ghost-button small" @click="applyMemberFinancePreset('current')">本月</button>
+                  <button type="button" class="ghost-button small" @click="applyMemberFinancePreset('prev')">上月</button>
+                  <button type="button" class="ghost-button small" @click="applyMemberFinancePreset('last30')">近30天</button>
+                  <button type="button" class="ghost-button small" @click="applyMemberFinancePreset('all')">全部</button>
+                </div>
+                <input v-model="financeState.memberKeyword" class="line-input finance-search" placeholder="搜会员 / 手机 / 卡号 / 产品">
+                <button type="button" class="ghost-button small" @click="loadMemberFinanceReport">刷新</button>
+                <button type="button" class="primary-action small" :disabled="financeState.exporting" @click="exportCurrentFinanceXlsx">
+                  <Download :size="14" /> {{ financeState.exporting ? '导出中…' : '导出财务 Excel (.xlsx)' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-else-if="financeState.subTab === 'cashbook'" class="finance-controls-stack">
+              <div class="finance-controls">
+                <label class="finance-inline-field">
+                  <span>开始日期</span>
+                  <input v-model="financeState.cashbookStartDate" type="date" @change="loadWechatCashbookReport({ useStoredOpening: true })">
+                </label>
+                <label class="finance-inline-field">
+                  <span>结束日期</span>
+                  <input v-model="financeState.cashbookEndDate" type="date" @change="loadWechatCashbookReport({ useStoredOpening: true })">
+                </label>
+                <div class="finance-preset-group">
+                  <button type="button" class="ghost-button small" @click="applyCashbookDatePreset('current')">本月</button>
+                  <button type="button" class="ghost-button small" @click="applyCashbookDatePreset('prev')">上月</button>
+                  <button type="button" class="ghost-button small" @click="applyCashbookDatePreset('last30')">近30天</button>
+                  <button type="button" class="ghost-button small" @click="applyCashbookDatePreset('last90')">近90天</button>
+                </div>
+                <label class="finance-inline-field">
+                  <span>口径</span>
+                  <select v-model="financeState.cashbookDateField" @change="loadWechatCashbookReport({ useStoredOpening: true })">
+                    <option value="settlement">按预计到账日</option>
+                    <option value="paid">按支付日期</option>
+                  </select>
+                </label>
+                <button type="button" class="ghost-button small" @click="loadWechatCashbookReport({ useStoredOpening: true })">刷新</button>
+                <button type="button" class="primary-action small" :disabled="financeState.exporting" @click="exportCurrentFinanceXlsx">
+                  <Download :size="14" /> {{ financeState.exporting ? '导出中…' : '导出 Excel (.xlsx)' }}
+                </button>
+              </div>
+              <div class="finance-controls finance-controls-secondary">
+                <label class="finance-inline-field">
+                  <span>期初结存</span>
+                  <input v-model="financeState.cashbookOpeningBalance" type="number" step="0.01" class="finance-narrow-input" @change="loadWechatCashbookReport({ useStoredOpening: false })">
+                </label>
+                <button type="button" class="ghost-button small" :disabled="financeState.cashbookOpeningSaving" @click="saveCashbookOpeningBalance">
+                  {{ financeState.cashbookOpeningSaving ? '保存中…' : '保存结存' }}
+                </button>
+                <select v-model="financeState.cashbookFilter" class="line-select finance-filter-select" aria-label="流水类型筛选">
+                  <option value="all">全部流水</option>
+                  <option value="recharge">会员充值</option>
+                  <option value="order">零售与堂饮</option>
+                  <option value="reservation_signup">茶室与活动</option>
+                  <option value="refund">微信退款</option>
+                  <option value="frozen">仅看潜在冻结</option>
+                  <option value="missing_cost">仅看待补成本</option>
                 </select>
+                <input v-model="financeState.cashbookKeyword" class="line-input finance-search" placeholder="搜单号 / 微信单号 / 客户 / 产品">
+                <button type="button" class="secondary-action small" @click="openBillReconcileModal">导入微信账单对账</button>
+              </div>
+            </div>
+
+            <div v-else class="finance-controls">
+              <span v-if="financeState.ledgerMemberLabel" class="finance-filter-pill">
+                会员：{{ financeState.ledgerMemberLabel }}
+                <button type="button" class="ghost-button small" @click="clearLedgerMemberFilter">×</button>
+              </span>
+              <select v-model="financeState.ledgerType" class="line-select finance-filter-select" @change="loadWalletLedger(true)">
+                <option value="all">全部变动</option>
+                <option value="recharge">会员充值</option>
+                <option value="payment">余额消费</option>
+                <option value="refund">退款退回</option>
+                <option value="adjustment">后台手动调整</option>
+              </select>
+              <label class="finance-inline-field">
+                <span>起</span>
+                <input v-model="financeState.ledgerStartDate" type="date" @change="loadWalletLedger(true)">
               </label>
               <label class="finance-inline-field">
-                <span>上月结存（元）</span>
-                <input v-model="financeState.cashbookOpeningBalance" type="number" step="0.01" class="finance-narrow-input" @change="loadWechatCashbookReport">
+                <span>止</span>
+                <input v-model="financeState.ledgerEndDate" type="date" @change="loadWalletLedger(true)">
               </label>
-              <button type="button" class="ghost-button small" @click="loadWechatCashbookReport">刷新</button>
-              <button type="button" class="primary-action small" :disabled="financeState.exporting" @click="exportCurrentFinanceXlsx">
-                <Download :size="14" /> {{ financeState.exporting ? '导出中…' : '导出 Excel (.xlsx)' }}
+              <input v-model="financeState.ledgerKeyword" class="line-input finance-search" placeholder="会员 / 手机 / 卡号 / 单号 / 原因" @keydown.enter="loadWalletLedger(true)">
+              <button type="button" class="ghost-button small" @click="loadWalletLedger(true)">查询</button>
+              <button v-if="hasPermission('export.read')" type="button" class="primary-action small" @click="exportWalletLedger">
+                <Download :size="14" /> 导出 CSV
               </button>
             </div>
           </div>
 
+          <!-- ====== 页签 0：月度总勾稽（三表对平） ====== -->
+          <template v-if="financeState.subTab === 'overview'">
+            <template v-if="financeState.overviewReport">
+              <div class="finance-reconcile-banner panel-card">
+                <div class="finance-reconcile-status">
+                  <span :class="['status-pill', financeState.overviewReport.checks.walletBalanced && financeState.overviewReport.checks.cashBridgeBalanced ? 'good' : 'warn']">
+                    {{ financeState.overviewReport.checks.walletBalanced && financeState.overviewReport.checks.cashBridgeBalanced ? '三表勾稽已平账' : '发现勾稽差异，请核对' }}
+                  </span>
+                  <small>
+                    对账月份：{{ financeMonthTitle(financeState.overviewReport.month) }} ·
+                    微信现金流入（含充值）与权责经营营收（含余额核销）的差异即为「会员储值净增减」与「退款/手续费」，下表已自动拆平。
+                  </small>
+                </div>
+                <div class="finance-reconcile-actions">
+                  <button
+                    v-if="financeState.overviewReport.wechatCash.potentialFrozenCount > 0"
+                    type="button"
+                    class="ghost-button small finance-warn-text"
+                    @click="jumpToCashbookFilter('frozen', financeState.overviewReport.month)"
+                  >潜在冻结 {{ financeState.overviewReport.wechatCash.potentialFrozenCount }} 笔（¥{{ money(financeState.overviewReport.wechatCash.potentialFrozenYuan) }}）→</button>
+                  <button
+                    v-if="financeState.overviewReport.accrualRevenue.missingCostCount > 0"
+                    type="button"
+                    class="ghost-button small finance-warn-text"
+                    @click="jumpToCashbookFilter('missing_cost', financeState.overviewReport.month)"
+                  >待补成本 {{ financeState.overviewReport.accrualRevenue.missingCostCount }} 笔 →</button>
+                </div>
+              </div>
+
+              <div class="finance-overview-grid">
+                <article class="panel-card finance-overview-card">
+                  <header>
+                    <span class="module-kicker">一 · 收付实现制</span>
+                    <h3>微信现金流（对微信商户账单）</h3>
+                  </header>
+                  <dl class="finance-overview-list">
+                    <div><dt>会员充值实收（本金）</dt><dd>¥{{ money(financeState.overviewReport.wechatCash.rechargeGrossYuan) }}</dd></div>
+                    <div><dt>微信直付消费（零售/堂饮/茶室/活动）</dt><dd>¥{{ money(financeState.overviewReport.wechatCash.directConsumeGrossYuan) }}</dd></div>
+                    <div><dt>微信收款毛总额</dt><dd><strong>¥{{ money(financeState.overviewReport.wechatCash.totalGrossInYuan) }}</strong></dd></div>
+                    <div><dt>减：微信退款（毛退）</dt><dd class="finance-expense-text">-¥{{ money(financeState.overviewReport.wechatCash.totalRefundGrossYuan) }}</dd></div>
+                    <div><dt>减：微信手续费净额（{{ financeState.overviewReport.feeRatePercent }}%）</dt><dd>-¥{{ money(financeState.overviewReport.wechatCash.feeNetYuan) }}</dd></div>
+                    <div class="highlight-row"><dt>支付月微信净入账现金</dt><dd><strong>¥{{ money(financeState.overviewReport.wechatCash.netCashPaidYuan) }}</strong></dd></div>
+                    <div><dt>预计到账月净入账（T+2 / T+10）</dt><dd>¥{{ money(financeState.overviewReport.wechatCash.netCashSettlementYuan) }}</dd></div>
+                    <div><dt>跨月在途时间差</dt><dd>¥{{ money(financeState.overviewReport.wechatCash.settlementTimingDiffYuan) }}</dd></div>
+                  </dl>
+                  <button type="button" class="secondary-action small" @click="jumpToCashbookFilter('all', financeState.overviewReport.month)">查看出纳日记账明细</button>
+                </article>
+
+                <article class="panel-card finance-overview-card">
+                  <header>
+                    <span class="module-kicker">二 · 负债总账</span>
+                    <h3>会员储值负债变动（对会员信息表）</h3>
+                  </header>
+                  <dl class="finance-overview-list">
+                    <div><dt>期初总储值余额（{{ financeState.overviewReport.prevMonth }} 末）</dt><dd>¥{{ money(financeState.overviewReport.memberLiability.openingBalanceYuan) }}</dd></div>
+                    <div><dt>加：本期新增额度（充值本金 ¥{{ money(financeState.overviewReport.memberLiability.rechargePrincipalYuan) }}）</dt><dd>+¥{{ money(financeState.overviewReport.memberLiability.actualCreditYuan) }}</dd></div>
+                    <div><dt>减：本期会员余额消费（毛）</dt><dd>-¥{{ money(financeState.overviewReport.memberLiability.balanceConsumeGrossYuan) }}</dd></div>
+                    <div><dt>加：余额消费原路退款</dt><dd>+¥{{ money(financeState.overviewReport.memberLiability.balanceRefundYuan) }}</dd></div>
+                    <div class="highlight-row"><dt>期末总储值余额</dt><dd><strong>¥{{ money(financeState.overviewReport.memberLiability.closingBalanceYuan) }}</strong></dd></div>
+                    <div><dt>其中：本金余额 / 赠送余额</dt><dd>¥{{ money(financeState.overviewReport.memberLiability.closingPrincipalYuan) }} / ¥{{ money(financeState.overviewReport.memberLiability.closingBonusYuan) }}</dd></div>
+                    <div>
+                      <dt>钱包勾稽差额（应为 ¥0）</dt>
+                      <dd :class="financeState.overviewReport.checks.walletBalanced ? '' : 'finance-warn-text'">
+                        ¥{{ money(financeState.overviewReport.checks.walletCloseDiff) }}
+                        （{{ financeState.overviewReport.memberLiability.reconciliationDiffCount }} 人异常）
+                      </dd>
+                    </div>
+                  </dl>
+                  <div v-if="financeState.overviewReport.memberLiability.reconciliationDiffs?.length" class="finance-diff-list">
+                    <button
+                      v-for="d in financeState.overviewReport.memberLiability.reconciliationDiffs"
+                      :key="`${d.memberId}-${d.month}`"
+                      type="button"
+                      class="ghost-button small finance-warn-text"
+                      @click="jumpToMemberDiff(d)"
+                    >{{ d.name }}{{ d.phone ? `(${d.phone})` : '' }} 差 ¥{{ money(d.diff) }} →</button>
+                  </div>
+                  <button type="button" class="secondary-action small" @click="switchFinanceSubTab('members')">查看会员信息表</button>
+                </article>
+
+                <article class="panel-card finance-overview-card">
+                  <header>
+                    <span class="module-kicker">三 · 权责发生制</span>
+                    <h3>当月经营营收与毛利（对经营分析）</h3>
+                  </header>
+                  <dl class="finance-overview-list">
+                    <div><dt>微信直付净消费（不含会员充值）</dt><dd>¥{{ money(financeState.overviewReport.accrualRevenue.wechatDirectNetYuan) }}</dd></div>
+                    <div><dt>会员余额净消费（已核销储值）</dt><dd>¥{{ money(financeState.overviewReport.accrualRevenue.balanceConsumeNetYuan) }}</dd></div>
+                    <div v-if="financeState.overviewReport.accrualRevenue.manualGrossYuan > 0"><dt>线下/手动单净消费</dt><dd>¥{{ money(financeState.overviewReport.accrualRevenue.manualNetYuan) }}</dd></div>
+                    <div class="highlight-row"><dt>当月权责净消费营收合计</dt><dd><strong>¥{{ money(financeState.overviewReport.accrualRevenue.netRevenueYuan) }}</strong></dd></div>
+                    <div><dt>减：茶叶成本 / 礼盒成本</dt><dd>-¥{{ money(financeState.overviewReport.accrualRevenue.teaCostYuan) }} / -¥{{ money(financeState.overviewReport.accrualRevenue.boxCostYuan) }}</dd></div>
+                    <div class="highlight-row"><dt>估算毛利（净营收 - 商品成本）</dt><dd><strong>¥{{ money(financeState.overviewReport.accrualRevenue.estimatedGrossProfitYuan) }}</strong></dd></div>
+                    <div><dt>待补成本笔数</dt><dd :class="financeState.overviewReport.accrualRevenue.missingCostCount > 0 ? 'finance-warn-text' : ''">{{ financeState.overviewReport.accrualRevenue.missingCostCount }} 笔</dd></div>
+                  </dl>
+                  <button type="button" class="secondary-action small" @click="switchFinanceSubTab('ledger')">查看钱包全量流水</button>
+                </article>
+              </div>
+            </template>
+            <EmptyState v-else title="暂无月度勾稽数据" hint="选择月份后点击刷新即可生成三表勾稽总览。" />
+          </template>
+
           <!-- ====== 页签 1：会员信息表 ====== -->
-          <template v-if="financeState.subTab === 'members'">
+          <template v-else-if="financeState.subTab === 'members'">
             <div v-if="displayedMemberFinanceReport" class="finance-kpi-grid">
               <article class="panel-card finance-kpi">
                 <span>区间充值本金</span>
@@ -8553,161 +9425,227 @@ onBeforeUnmount(() => {
 
             <article class="panel-card finance-table-card">
               <div class="finance-table-note">
-                <span>提示：到账月份按微信结算规则（充值 T+2）自动推算；点击任意「到账月份」或「成本」即可手动校准/补录，导出 Excel 自动保留合并表头。</span>
+                <span>
+                  区间：<strong>{{ financeState.memberStartDate }} 至 {{ financeState.memberEndDate }}</strong> · 网页展示紧凑概览（点任意行展开充值/消费明细并校准成本）；点「导出财务 Excel」仍生成按月横向合并表头。
+                </span>
                 <span v-if="displayedMemberFinanceReport && displayedMemberFinanceReport.summary.reconciliationDiffCount > 0" class="finance-warn-text">
-                  · 注意：有 {{ displayedMemberFinanceReport.summary.reconciliationDiffCount }} 项月末余额与期初+增额-消费存在勾稽差额（累计 ¥{{ money(displayedMemberFinanceReport.summary.reconciliationDiffTotal) }}），请核对对应流水。
+                  · 注意：有 {{ displayedMemberFinanceReport.summary.reconciliationDiffCount }} 项余额勾稽差额（累计 ¥{{ money(displayedMemberFinanceReport.summary.reconciliationDiffTotal) }}）：
+                  <button
+                    v-for="d in (financeState.memberReport.reconciliationDiffs || []).slice(0, 6)"
+                    :key="`diff-${d.memberId}-${d.month}`"
+                    type="button"
+                    class="finance-inline-link"
+                    @click="openMemberFullLedger(d)"
+                  >{{ d.name }}({{ d.month }} 差¥{{ money(d.diff) }})</button>
                 </span>
                 <span v-if="financeState.memberReport && financeState.memberReport.dataScope && financeState.memberReport.dataScope.truncated" class="finance-warn-text">
                   · 数据量已达单次读取上限（{{ financeState.memberReport.dataScope.maxRows }} 条，集合：{{ (financeState.memberReport.dataScope.truncatedCollections || []).join('、') }}），历史余额可能不完整。
                 </span>
               </div>
               <div v-if="financeState.memberReport && filteredFinanceMembers.length" class="finance-table-scroll">
-                <table class="finance-sheet finance-member-sheet">
+                <table class="finance-clean-table finance-member-overview-table">
                   <thead>
                     <tr>
-                      <th rowspan="2" class="sticky-col-1">会员编号</th>
-                      <th rowspan="2" class="sticky-col-2">会员名称</th>
-                      <th
-                        v-for="(m, mIdx) in financeState.memberReport.months"
-                        :key="`mh-${m}`"
-                        colspan="11"
-                        :class="['month-group-head', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']"
-                      >{{ financeMonthTitle(m) }}</th>
-                    </tr>
-                    <tr>
-                      <template v-for="(m, mIdx) in financeState.memberReport.months" :key="`ms-${m}`">
-                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">充值时间</th>
-                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">到账月份</th>
-                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">会员充值</th>
-                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">实际额度</th>
-                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">消费额度</th>
-                        <th :class="['col-product', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">消费产品</th>
-                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">茶叶成本</th>
-                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">礼盒成本</th>
-                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">储值余额</th>
-                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">本金余额</th>
-                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">赠送余额</th>
-                      </template>
+                      <th class="cell-center" style="width: 56px;">编号</th>
+                      <th>会员信息</th>
+                      <th class="cell-num">区间充值（本金 / 增额）</th>
+                      <th class="cell-num">区间消费</th>
+                      <th class="cell-num">茶叶 / 礼盒成本</th>
+                      <th class="cell-num">期末储值余额</th>
+                      <th class="cell-center">对账状态</th>
+                      <th class="cell-center" style="width: 112px;">明细</th>
                     </tr>
                   </thead>
                   <tbody>
                     <template v-for="entry in filteredFinanceMembers" :key="entry.member.memberId || entry.member.memberNo">
-                      <tr v-for="subIdx in entry.subIndices" :key="`${entry.member.memberId}-${subIdx}`">
-                        <td v-if="subIdx === 0" :rowspan="entry.rowSpan" class="sticky-col-1 cell-center">{{ entry.member.memberNo }}</td>
-                        <td v-if="subIdx === 0" :rowspan="entry.rowSpan" class="sticky-col-2 cell-name">{{ entry.member.name }}</td>
-                        <template v-for="(m, mIdx) in financeState.memberReport.months" :key="`${entry.member.memberId}-${m}-${subIdx}`">
-                          <template v-if="entry.member.months && entry.member.months[m]">
-                            <!-- 充值列（若该月 <= 1 条充值则跨行合并） -->
-                            <template v-if="subIdx === 0 || (entry.member.months[m].recharges || []).length > 1">
-                              <td
-                                :rowspan="(entry.member.months[m].recharges || []).length <= 1 ? entry.rowSpan : 1"
-                                :class="['cell-center', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']"
-                              >{{ (entry.member.months[m].recharges[subIdx] || {}).rechargeDate || '' }}</td>
-                              <td
-                                :rowspan="(entry.member.months[m].recharges || []).length <= 1 ? entry.rowSpan : 1"
-                                :class="['cell-center', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']"
-                              >
-                                <button
-                                  v-if="entry.member.months[m].recharges[subIdx] && !entry.member.months[m].recharges[subIdx].isAdjustment"
-                                  type="button"
-                                  class="finance-cell-btn"
-                                  :title="'点击校准到账月份（系统推算：' + entry.member.months[m].recharges[subIdx].estimatedMonth + '）'"
-                                  @click="openFinanceOverrideModal('member_recharge', entry.member.months[m].recharges[subIdx], { title: `${entry.member.name} · 校准到账月份`, hint: `充值日期 ${entry.member.months[m].recharges[subIdx].rechargeDate}，系统按 T+2 推算为 ${entry.member.months[m].recharges[subIdx].estimatedMonth}` })"
-                                >{{ entry.member.months[m].recharges[subIdx].settlementMonth }}</button>
-                                <span v-else-if="entry.member.months[m].recharges[subIdx]">{{ entry.member.months[m].recharges[subIdx].settlementMonth }}</span>
-                              </td>
-                              <td
-                                :rowspan="(entry.member.months[m].recharges || []).length <= 1 ? entry.rowSpan : 1"
-                                :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']"
-                              >{{ financeNumText((entry.member.months[m].recharges[subIdx] || {}).rechargePrincipal) }}</td>
-                              <td
-                                :rowspan="(entry.member.months[m].recharges || []).length <= 1 ? entry.rowSpan : 1"
-                                :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']"
-                              >{{ financeNumText((entry.member.months[m].recharges[subIdx] || {}).actualCredit) }}</td>
+                      <tr
+                        :class="['finance-member-row', { expanded: isMemberFinanceExpanded(entry.member), quiet: !entry.hasActivity && !(entry.endBalance && entry.endBalance.balance > 0) }]"
+                        @click="toggleMemberFinanceDetail(entry.member)"
+                      >
+                        <td class="cell-center finance-muted-num">#{{ entry.member.memberNo }}</td>
+                        <td>
+                          <div class="finance-primary-cell">
+                            <button
+                              type="button"
+                              class="finance-member-link"
+                              title="点击查看该会员完整钱包流水"
+                              @click.stop="openMemberFullLedger(entry.member)"
+                            ><strong>{{ entry.member.name }}</strong></button>
+                            <span v-if="entry.member.cardNo" class="finance-code-chip">{{ entry.member.cardNo }}</span>
+                          </div>
+                          <small class="finance-subdate">
+                            {{ entry.member.phone || '未留手机号' }}
+                            <template v-if="entry.member.joinedDate"> · 入会 {{ entry.member.joinedDate }}</template>
+                          </small>
+                        </td>
+                        <td class="cell-num">
+                          <div class="cell-strong">{{ entry.rechargePrincipal !== 0 ? `¥${money(entry.rechargePrincipal)}` : '—' }}</div>
+                          <small v-if="entry.actualCredit !== 0" class="finance-subdate">实增 ¥{{ money(entry.actualCredit) }}</small>
+                        </td>
+                        <td class="cell-num">
+                          <div class="cell-strong">{{ entry.consumptionTotal !== 0 ? `¥${money(entry.consumptionTotal)}` : '—' }}</div>
+                          <small v-if="entry.consumptions.length" class="finance-subdate">共 {{ entry.consumptions.length }} 笔</small>
+                        </td>
+                        <td class="cell-num">
+                          <div>
+                            <template v-if="entry.teaCostTotal > 0 || entry.boxCostTotal > 0">
+                              ¥{{ financeNumText(entry.teaCostTotal) || '0' }} / ¥{{ financeNumText(entry.boxCostTotal) || '0' }}
                             </template>
+                            <span v-else class="finance-subdate">—</span>
+                          </div>
+                          <small v-if="entry.missingCostCount > 0" class="finance-warn-text">{{ entry.missingCostCount }} 笔待补</small>
+                        </td>
+                        <td class="cell-num">
+                          <div class="cell-strong">{{ entry.endBalance ? `¥${money(entry.endBalance.balance)}` : '¥0' }}</div>
+                          <small v-if="entry.endBalance" class="finance-subdate">
+                            本 ¥{{ financeNumText(entry.endBalance.principalBalance) }} · 赠 ¥{{ financeNumText(entry.endBalance.bonusBalance) }}
+                          </small>
+                        </td>
+                        <td class="cell-center">
+                          <span v-if="entry.diffCount > 0" class="finance-tag-warn">差 ¥{{ financeNumText(entry.diffMax) }}</span>
+                          <span v-else class="finance-tag-ok">已平</span>
+                        </td>
+                        <td class="cell-center">
+                          <button
+                            type="button"
+                            class="ghost-button small"
+                            @click.stop="toggleMemberFinanceDetail(entry.member)"
+                          >{{ isMemberFinanceExpanded(entry.member) ? '收起 ▴' : `明细 (${entry.recharges.length + entry.consumptions.length}) ▾` }}</button>
+                        </td>
+                      </tr>
 
-                            <!-- 消费列（逐笔展示） -->
-                            <td :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
-                              {{ financeNumText((entry.member.months[m].consumptions[subIdx] || {}).amount) }}
-                            </td>
-                            <td :class="['col-product', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
-                              {{ (entry.member.months[m].consumptions[subIdx] || {}).productSummary || '' }}
-                            </td>
-                            <td :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
-                              <button
-                                v-if="entry.member.months[m].consumptions[subIdx]"
-                                type="button"
-                                :class="['finance-cell-btn', { missing: entry.member.months[m].consumptions[subIdx].teaCostYuan === null }]"
-                                @click="openFinanceOverrideModal('member_consumption', entry.member.months[m].consumptions[subIdx], { title: `${entry.member.name} · 补录/校准消费成本`, hint: `${entry.member.months[m].consumptions[subIdx].date} · ¥${entry.member.months[m].consumptions[subIdx].amount}` })"
-                              >{{ entry.member.months[m].consumptions[subIdx].teaCostYuan !== null ? financeNumText(entry.member.months[m].consumptions[subIdx].teaCostYuan) : '补录' }}</button>
-                            </td>
-                            <td :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
-                              <button
-                                v-if="entry.member.months[m].consumptions[subIdx]"
-                                type="button"
-                                :class="['finance-cell-btn', { muted: entry.member.months[m].consumptions[subIdx].boxCostYuan === null }]"
-                                @click="openFinanceOverrideModal('member_consumption', entry.member.months[m].consumptions[subIdx], { title: `${entry.member.name} · 补录/校准消费成本`, hint: `${entry.member.months[m].consumptions[subIdx].date} · ¥${entry.member.months[m].consumptions[subIdx].amount}` })"
-                              >{{ entry.member.months[m].consumptions[subIdx].boxCostYuan !== null ? financeNumText(entry.member.months[m].consumptions[subIdx].boxCostYuan) : '—' }}</button>
-                            </td>
+                      <!-- 展开后的清爽明细抽屉行 -->
+                      <tr v-if="isMemberFinanceExpanded(entry.member)" class="finance-detail-tr">
+                        <td colspan="8" class="finance-detail-td">
+                          <div class="finance-detail-grid">
+                            <div class="finance-detail-box">
+                              <div class="finance-detail-head">
+                                <strong>充值 / 增额记录（{{ entry.recharges.length }} 笔）</strong>
+                                <button type="button" class="finance-inline-link" @click="openMemberFullLedger(entry.member)">查看全部钱包流水 →</button>
+                              </div>
+                              <table v-if="entry.recharges.length" class="finance-subtable">
+                                <thead>
+                                  <tr>
+                                    <th>日期</th>
+                                    <th>到账月份</th>
+                                    <th class="cell-num">本金</th>
+                                    <th class="cell-num">实增额度</th>
+                                    <th class="cell-center">操作</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  <tr v-for="rc in entry.recharges" :key="rc.overrideKey || rc.id">
+                                    <td>{{ rc.rechargeDate }}</td>
+                                    <td>{{ rc.settlementMonth }}</td>
+                                    <td class="cell-num">¥{{ financeNumText(rc.rechargePrincipal) }}</td>
+                                    <td class="cell-num cell-strong">¥{{ financeNumText(rc.actualCredit) }}</td>
+                                    <td class="cell-center">
+                                      <button
+                                        v-if="!rc.isAdjustment"
+                                        type="button"
+                                        class="finance-cell-btn"
+                                        @click="openFinanceOverrideModal('member_recharge', rc, { title: `${entry.member.name} · 校准到账月份`, hint: `充值日期 ${rc.rechargeDate}，系统按 T+2 推算为 ${rc.estimatedMonth}` })"
+                                      >校准到账</button>
+                                      <span v-else class="finance-subdate">调账</span>
+                                    </td>
+                                  </tr>
+                                </tbody>
+                              </table>
+                              <p v-else class="finance-detail-empty">所选日期区间内无充值记录</p>
+                            </div>
 
-                            <!-- 月末余额列（按会员跨行合并） -->
-                            <template v-if="subIdx === 0">
-                              <td :rowspan="entry.rowSpan" :class="['cell-num cell-strong', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
-                                {{ entry.member.months[m].endBalance ? financeNumText(entry.member.months[m].endBalance.balance) : '' }}
-                              </td>
-                              <td :rowspan="entry.rowSpan" :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
-                                {{ entry.member.months[m].endBalance ? financeNumText(entry.member.months[m].endBalance.principalBalance) : '' }}
-                              </td>
-                              <td :rowspan="entry.rowSpan" :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
-                                {{ entry.member.months[m].endBalance ? financeNumText(entry.member.months[m].endBalance.bonusBalance) : '' }}
-                              </td>
-                            </template>
-                          </template>
-                        </template>
+                            <div class="finance-detail-box">
+                              <div class="finance-detail-head">
+                                <strong>余额消费 / 退款记录（{{ entry.consumptions.length }} 笔）</strong>
+                              </div>
+                              <table v-if="entry.consumptions.length" class="finance-subtable">
+                                <thead>
+                                  <tr>
+                                    <th>日期</th>
+                                    <th>消费产品 / 单号</th>
+                                    <th class="cell-num">金额</th>
+                                    <th class="cell-num">茶 / 盒成本</th>
+                                    <th class="cell-center">操作</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  <tr v-for="cs in entry.consumptions" :key="cs.overrideKey || cs.sourceId">
+                                    <td>{{ cs.date }}</td>
+                                    <td class="col-product">
+                                      <div>{{ cs.productSummary }}</div>
+                                      <small v-if="cs.orderNo" class="finance-subdate mono-id">{{ cs.orderNo }}</small>
+                                    </td>
+                                    <td :class="['cell-num cell-strong', cs.amount < 0 ? 'finance-expense-text' : '']">¥{{ financeNumText(cs.amount) }}</td>
+                                    <td class="cell-num">
+                                      <span v-if="cs.teaCostYuan !== null || cs.boxCostYuan !== null">
+                                        {{ cs.teaCostYuan !== null ? `¥${financeNumText(cs.teaCostYuan)}` : '—' }} / {{ cs.boxCostYuan !== null ? `¥${financeNumText(cs.boxCostYuan)}` : '—' }}
+                                      </span>
+                                      <span v-else-if="cs.costSource === 'missing'" class="finance-warn-text">待补</span>
+                                      <span v-else class="finance-subdate">—</span>
+                                    </td>
+                                    <td class="cell-center">
+                                      <button
+                                        type="button"
+                                        :class="['finance-cell-btn', { missing: cs.costSource === 'missing' }]"
+                                        @click="openFinanceOverrideModal('member_consumption', cs, { title: `${entry.member.name} · 补录/校准消费成本`, hint: `${cs.date} · ¥${cs.amount}` })"
+                                      >{{ cs.costSource === 'missing' ? '补录成本' : '校准' }}</button>
+                                    </td>
+                                  </tr>
+                                </tbody>
+                              </table>
+                              <p v-else class="finance-detail-empty">所选日期区间内无消费记录</p>
+                            </div>
+                          </div>
+                        </td>
                       </tr>
                     </template>
                   </tbody>
                   <tfoot>
                     <tr class="finance-total-row">
-                      <td colspan="2" class="sticky-col-1 cell-center">{{ financeState.memberKeyword.trim() ? '筛选合计' : '合计' }}</td>
-                      <template v-for="(m, mIdx) in displayedMemberFinanceReport.months" :key="`mt-${m}`">
-                        <td :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'"></td>
-                        <td :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'"></td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).rechargePrincipal) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).actualCredit) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).consumptionTotal) }}</td>
-                        <td :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'"></td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).teaCostTotal) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).boxCostTotal) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).endBalanceTotal) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).endPrincipalTotal) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).endBonusTotal) }}</td>
-                      </template>
+                      <td colspan="2" class="cell-center">{{ financeState.memberKeyword.trim() ? '筛选合计' : '区间合计' }}（{{ displayedMemberFinanceReport.summary.memberCount }} 人）</td>
+                      <td class="cell-num">
+                        <div>¥{{ money(displayedMemberFinanceReport.summary.totalRechargePrincipal) }}</div>
+                        <small class="finance-subdate">实增 ¥{{ money(displayedMemberFinanceReport.summary.totalActualCredit) }}</small>
+                      </td>
+                      <td class="cell-num">¥{{ money(displayedMemberFinanceReport.summary.totalConsumption) }}</td>
+                      <td class="cell-num">¥{{ financeNumText(displayedMemberFinanceReport.summary.totalTeaCost) }} / ¥{{ financeNumText(displayedMemberFinanceReport.summary.totalBoxCost) }}</td>
+                      <td class="cell-num">
+                        <div>¥{{ money(displayedMemberFinanceReport.summary.endingBalance) }}</div>
+                        <small class="finance-subdate">本 ¥{{ financeNumText(displayedMemberFinanceReport.summary.endingPrincipalBalance) }} · 赠 ¥{{ financeNumText(displayedMemberFinanceReport.summary.endingBonusBalance) }}</small>
+                      </td>
+                      <td colspan="2"></td>
                     </tr>
                   </tfoot>
                 </table>
               </div>
-              <EmptyState v-else title="暂无会员财务数据" hint="可调整上方起始/结束月份或点击「全部历史」查看。" />
+              <EmptyState v-else title="暂无会员财务数据" hint="可调整上方开始/结束日期或点击「全部」查看。" />
             </article>
           </template>
 
           <!-- ====== 页签 2：出纳日记账（微信小程序） ====== -->
-          <template v-else>
+          <template v-else-if="financeState.subTab === 'cashbook'">
             <div v-if="financeState.cashbookReport" class="finance-kpi-grid">
               <article class="panel-card finance-kpi">
                 <span>微信小程序实收合计</span>
                 <strong>¥{{ money(financeState.cashbookReport.summary.totalIncomeYuan) }}</strong>
-                <small>共 {{ financeState.cashbookReport.summary.count }} 笔（不含会员余额消费）</small>
+                <small>
+                  共 {{ financeState.cashbookReport.summary.count }} 笔
+                  <template v-if="financeState.cashbookOpeningSource === 'saved'"> · 期初已保存</template>
+                  <template v-else-if="financeState.cashbookOpeningSource === 'chained'"> · 期初自动承接上月</template>
+                </small>
               </article>
               <article class="panel-card finance-kpi">
                 <span>客户扫码总额 / 手续费</span>
                 <strong>¥{{ money(financeState.cashbookReport.summary.totalGrossYuan) }}</strong>
-                <small>手续费 ¥{{ money(financeState.cashbookReport.summary.totalFeeYuan) }}（默认费率 {{ financeState.cashbookReport.feeRatePercent }}%）</small>
+                <small>手续费 ¥{{ money(financeState.cashbookReport.summary.totalFeeYuan) }}（默认 {{ financeState.cashbookReport.feeRatePercent }}%，支持导入微信账单校准）</small>
               </article>
               <article class="panel-card finance-kpi">
-                <span>退款支出</span>
+                <span>退款支出 / 潜在冻结</span>
                 <strong>¥{{ money(financeState.cashbookReport.summary.totalExpenseYuan) }}</strong>
-                <small>期末结余 ¥{{ money(financeState.cashbookReport.summary.closingBalanceYuan) }}</small>
+                <small v-if="financeState.cashbookReport.summary.unshippedWxCount > 0" class="finance-warn-text">
+                  {{ financeState.cashbookReport.summary.unshippedWxCount }} 笔发货未同步（¥{{ money(financeState.cashbookReport.summary.unshippedWxGrossYuan) }}）
+                </small>
+                <small v-else>期末结余 ¥{{ money(financeState.cashbookReport.summary.closingBalanceYuan) }}</small>
               </article>
               <article class="panel-card finance-kpi">
                 <span>茶叶 / 礼盒成本</span>
@@ -8719,95 +9657,191 @@ onBeforeUnmount(() => {
 
             <article class="panel-card finance-table-card">
               <div class="finance-table-note">
-                <span>口径说明：仅包含微信小程序真实资金流（会员充值、微信直付商品/堂饮/预约/活动、微信退款）；会员余额消费已在充值到账时计入现金，此处不重复计收。</span>
+                <span>
+                  区间：<strong>{{ financeState.cashbookStartDate }} 至 {{ financeState.cashbookEndDate }}</strong> · 仅含微信小程序真实资金流（充值 / 微信直付 / 微信退款），导出 Excel 保留完整 12 列格式。
+                </span>
+                <span v-if="financeState.cashbookFilter !== 'all' || financeState.cashbookKeyword.trim()" class="finance-subdate">
+                  · 当前筛选命中 {{ filteredCashbookRows.length }} / {{ financeState.cashbookReport?.rows?.length || 0 }} 笔
+                </span>
                 <span v-if="financeState.cashbookReport && financeState.cashbookReport.dataScope && financeState.cashbookReport.dataScope.truncated" class="finance-warn-text">
                   · 数据量已达单次读取上限（{{ financeState.cashbookReport.dataScope.maxRows }} 条，集合：{{ (financeState.cashbookReport.dataScope.truncatedCollections || []).join('、') }}），部分历史流水可能未完整加载。
                 </span>
               </div>
               <div v-if="financeState.cashbookReport" class="finance-table-scroll">
-                <table class="finance-sheet finance-cashbook-sheet">
+                <table class="finance-clean-table finance-cashbook-clean">
                   <thead>
                     <tr>
-                      <th>日期</th>
-                      <th>摘要</th>
-                      <th>收入</th>
-                      <th>支出</th>
-                      <th>余额</th>
-                      <th>发票情况</th>
-                      <th>备注</th>
-                      <th>客户扫码</th>
-                      <th>手续费</th>
-                      <th>茶叶成本</th>
-                      <th>礼盒成本</th>
-                      <th class="col-product">销售产品</th>
-                      <th>操作</th>
+                      <th class="cell-center">日期</th>
+                      <th>摘要 / 客户</th>
+                      <th>产品 / 单号</th>
+                      <th class="cell-num">实收 / 支出</th>
+                      <th class="cell-num">扫码 / 手续费</th>
+                      <th class="cell-num">结余</th>
+                      <th class="cell-num">茶 / 盒成本</th>
+                      <th class="cell-center">状态 / 发票</th>
+                      <th class="cell-center" style="width: 72px;">操作</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr class="finance-opening-row">
                       <td class="cell-center">—</td>
-                      <td><strong>上月结存</strong></td>
+                      <td><strong>期初结存</strong></td>
+                      <td class="finance-subdate">承接上期结余（可在上方修改保存）</td>
                       <td></td>
                       <td></td>
-                      <td class="cell-num cell-strong">{{ money(financeState.cashbookReport.openingBalanceYuan) }}</td>
-                      <td></td>
-                      <td></td>
-                      <td></td>
-                      <td></td>
-                      <td></td>
+                      <td class="cell-num cell-strong">¥{{ money(financeState.cashbookReport.openingBalanceYuan) }}</td>
                       <td></td>
                       <td></td>
                       <td></td>
                     </tr>
-                    <tr v-for="row in financeState.cashbookReport.rows" :key="row.overrideKey">
+                    <tr v-for="row in filteredCashbookRows" :key="row.overrideKey" :class="{ 'finance-frozen-row': row.isPotentialFrozen }">
                       <td class="cell-center">
-                        <div>{{ row.date }}</div>
+                        <div class="cell-strong">{{ row.date }}</div>
                         <small v-if="row.paidDate && row.paidDate !== row.date" class="finance-subdate">付 {{ row.paidDate.slice(5) }}</small>
                       </td>
-                      <td>{{ row.summary }}</td>
-                      <td class="cell-num">{{ row.incomeYuan > 0 ? money(row.incomeYuan) : '' }}</td>
-                      <td class="cell-num finance-expense-text">{{ row.expenseYuan > 0 ? money(row.expenseYuan) : '' }}</td>
-                      <td class="cell-num cell-strong">{{ money(row.balanceYuan) }}</td>
-                      <td class="cell-center">{{ row.invoiceStatus }}</td>
-                      <td class="cell-center">{{ row.remark }}</td>
-                      <td class="cell-num">{{ row.grossYuan > 0 ? money(row.grossYuan) : '' }}</td>
-                      <td class="cell-num">{{ row.feeYuan !== 0 && row.feeYuan != null ? money(row.feeYuan) : '' }}</td>
-                      <td class="cell-num">
-                        <span v-if="row.teaCostYuan !== null">{{ financeNumText(row.teaCostYuan) }}</span>
-                        <span v-else-if="row.costSource === 'missing'" class="finance-warn-text">待补</span>
+                      <td>
+                        <div class="finance-primary-cell">
+                          <strong>{{ row.summary }}</strong>
+                          <span class="finance-biz-chip">{{ row.bizLabel || row.sourceType }}</span>
+                        </div>
+                        <small class="finance-subdate">
+                          {{ row.customerName || '微信客户' }}
+                          <template v-if="row.customerPhone"> · {{ row.customerPhone }}</template>
+                        </small>
                       </td>
-                      <td class="cell-num">{{ row.boxCostYuan !== null ? financeNumText(row.boxCostYuan) : '' }}</td>
-                      <td class="col-product">{{ row.productSummary }}</td>
+                      <td class="col-product">
+                        <div>{{ row.productSummary || '—' }}</div>
+                        <small v-if="row.orderNo || row.transactionId" class="finance-subdate mono-id">
+                          {{ row.orderNo || '' }}
+                          <template v-if="row.transactionId"> · 微信 {{ row.transactionId.slice(-8) }}</template>
+                        </small>
+                      </td>
+                      <td class="cell-num">
+                        <div v-if="row.incomeYuan > 0" class="cell-strong finance-income-text">+¥{{ money(row.incomeYuan) }}</div>
+                        <div v-if="row.expenseYuan > 0" class="cell-strong finance-expense-text">-¥{{ money(row.expenseYuan) }}</div>
+                      </td>
+                      <td class="cell-num">
+                        <div>{{ row.grossYuan > 0 ? `¥${money(row.grossYuan)}` : '—' }}</div>
+                        <small v-if="row.feeYuan !== 0 && row.feeYuan != null" class="finance-subdate">费 ¥{{ money(row.feeYuan) }}</small>
+                      </td>
+                      <td class="cell-num cell-strong">¥{{ money(row.balanceYuan) }}</td>
+                      <td class="cell-num">
+                        <template v-if="row.teaCostYuan !== null || row.boxCostYuan !== null">
+                          {{ row.teaCostYuan !== null ? `¥${financeNumText(row.teaCostYuan)}` : '—' }} / {{ row.boxCostYuan !== null ? `¥${financeNumText(row.boxCostYuan)}` : '—' }}
+                        </template>
+                        <span v-else-if="row.costSource === 'missing'" class="finance-warn-text">待补</span>
+                        <span v-else class="finance-subdate">—</span>
+                      </td>
+                      <td class="cell-center">
+                        <div>
+                          <span v-if="row.sourceType === 'refund'" class="finance-subdate">退款</span>
+                          <span v-else-if="row.wxShippingUploaded" class="finance-tag-ok">已同步</span>
+                          <span v-else-if="row.isPotentialFrozen" class="finance-tag-warn">未同步</span>
+                          <span v-else class="finance-subdate">—</span>
+                        </div>
+                        <small v-if="row.invoiceStatus" class="finance-subdate">{{ row.invoiceStatus }}</small>
+                      </td>
                       <td class="cell-center">
                         <button
                           type="button"
                           class="ghost-button small"
-                          @click="openFinanceOverrideModal('cashbook', row, { title: '校准出纳流水', hint: `${row.summary} · 支付日 ${row.paidDate} · 系统推算到账 ${row.estimatedDate}` })"
+                          @click="openFinanceOverrideModal('cashbook', row, { title: '校准出纳流水', hint: `${row.summary} · 单号 ${row.orderNo || '-'} · 支付日 ${row.paidDate} · 推算到账 ${row.estimatedDate}` })"
                         >校准</button>
                       </td>
                     </tr>
-                    <tr v-if="!financeState.cashbookReport.rows.length">
-                      <td colspan="13" class="cell-center finance-empty-row">本月暂无微信小程序资金流水，可切换其他月份或改按「支付日期」查看。</td>
+                    <tr v-if="!filteredCashbookRows.length">
+                      <td colspan="9" class="cell-center finance-empty-row">当前日期区间暂无微信小程序资金流水，可调整开始/结束日期或切换「按支付日期」查看。</td>
                     </tr>
                   </tbody>
                   <tfoot>
                     <tr class="finance-total-row">
-                      <td></td>
-                      <td>本月合计</td>
-                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalIncomeYuan) }}</td>
-                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalExpenseYuan) }}</td>
-                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.closingBalanceYuan) }}</td>
-                      <td></td>
-                      <td></td>
-                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalGrossYuan) }}</td>
-                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalFeeYuan) }}</td>
-                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalTeaCostYuan) }}</td>
-                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalBoxCostYuan) }}</td>
-                      <td></td>
-                      <td></td>
+                      <td colspan="3" class="cell-center">区间合计（{{ financeState.cashbookReport.summary.count }} 笔）</td>
+                      <td class="cell-num">
+                        <div class="finance-income-text">+¥{{ money(financeState.cashbookReport.summary.totalIncomeYuan) }}</div>
+                        <small v-if="financeState.cashbookReport.summary.totalExpenseYuan > 0" class="finance-expense-text">-¥{{ money(financeState.cashbookReport.summary.totalExpenseYuan) }}</small>
+                      </td>
+                      <td class="cell-num">
+                        <div>¥{{ money(financeState.cashbookReport.summary.totalGrossYuan) }}</div>
+                        <small class="finance-subdate">费 ¥{{ money(financeState.cashbookReport.summary.totalFeeYuan) }}</small>
+                      </td>
+                      <td class="cell-num">¥{{ money(financeState.cashbookReport.summary.closingBalanceYuan) }}</td>
+                      <td class="cell-num">¥{{ financeNumText(financeState.cashbookReport.summary.totalTeaCostYuan) }} / ¥{{ financeNumText(financeState.cashbookReport.summary.totalBoxCostYuan) }}</td>
+                      <td colspan="2"></td>
                     </tr>
                   </tfoot>
                 </table>
+              </div>
+            </article>
+          </template>
+
+          <!-- ====== 页签 3：会员钱包全量流水 ====== -->
+          <template v-else>
+            <div class="finance-kpi-grid">
+              <article class="panel-card finance-kpi">
+                <span>命中流水笔数</span>
+                <strong>{{ numberText(financeState.ledgerSummary.count) }}</strong>
+                <small>{{ financeState.ledgerMemberLabel ? `仅看 ${financeState.ledgerMemberLabel}` : '覆盖全部会员钱包流水' }}</small>
+              </article>
+              <article class="panel-card finance-kpi">
+                <span>入账总额（充值/退款/增额）</span>
+                <strong>+¥{{ money(financeState.ledgerSummary.totalCreditYuan) }}</strong>
+                <small>仅统计已入账（posted）流水</small>
+              </article>
+              <article class="panel-card finance-kpi">
+                <span>支出总额（消费/扣减/充值退款）</span>
+                <strong class="finance-expense-text">-¥{{ money(financeState.ledgerSummary.totalDebitYuan) }}</strong>
+                <small>含商城、堂饮、预约、活动及柜台手扣</small>
+              </article>
+              <article class="panel-card finance-kpi">
+                <span>区间净变动</span>
+                <strong>{{ financeState.ledgerSummary.netYuan >= 0 ? '+' : '-' }}¥{{ money(Math.abs(financeState.ledgerSummary.netYuan)) }}</strong>
+                <small>可按单号/会员/日期交叉核对</small>
+              </article>
+            </div>
+
+            <article class="panel-card finance-table-card">
+              <div v-if="financeState.ledgerEntries.length" class="finance-table-scroll">
+                <table class="finance-sheet finance-ledger-sheet">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>会员 / 手机 / 卡号</th>
+                      <th>类型</th>
+                      <th>变动金额</th>
+                      <th>本金变动</th>
+                      <th>赠送变动</th>
+                      <th>变动后余额</th>
+                      <th>关联单号</th>
+                      <th class="col-product">说明 / 商品</th>
+                      <th>操作人</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="item in financeState.ledgerEntries" :key="item._id">
+                      <td class="cell-center">{{ formatDate(item.createdAt) }}</td>
+                      <td>
+                        <div><strong>{{ item.memberName }}</strong></div>
+                        <small class="finance-subdate">{{ [item.memberPhone, item.memberCardNo].filter(Boolean).join(' · ') || '—' }}</small>
+                      </td>
+                      <td class="cell-center">{{ item.typeLabel }}</td>
+                      <td :class="['cell-num cell-strong', item.amountYuan < 0 ? 'finance-expense-text' : '']">
+                        {{ item.amountYuan >= 0 ? '+' : '' }}{{ money(item.amountYuan) }}
+                      </td>
+                      <td class="cell-num">{{ item.principalYuan >= 0 ? '+' : '' }}{{ money(item.principalYuan) }}</td>
+                      <td class="cell-num">{{ item.bonusYuan >= 0 ? '+' : '' }}{{ money(item.bonusYuan) }}</td>
+                      <td class="cell-num cell-strong">{{ item.balanceAfterYuan == null ? '—' : money(item.balanceAfterYuan) }}</td>
+                      <td class="mono-id">{{ item.orderNo || '—' }}</td>
+                      <td class="col-product">{{ item.productSummary || item.reason || '—' }}</td>
+                      <td class="cell-center">{{ item.adminName || '系统' }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <EmptyState v-else title="暂无钱包流水记录" hint="可清空筛选条件或调整日期范围重新查询。" />
+              <div v-if="financeState.ledgerPage.total > financeState.ledgerPage.pageSize" class="pager">
+                <span>第 {{ financeState.ledgerPage.page }} / {{ financeState.ledgerPage.pageCount }} 页（共 {{ financeState.ledgerPage.total }} 条）</span>
+                <button type="button" :disabled="financeState.ledgerPage.page <= 1" @click="changeLedgerPage(-1)">上一页</button>
+                <button type="button" :disabled="financeState.ledgerPage.page >= financeState.ledgerPage.pageCount" @click="changeLedgerPage(1)">下一页</button>
               </div>
             </article>
           </template>
@@ -9364,6 +10398,108 @@ onBeforeUnmount(() => {
         </section>
       </section>
 
+      <div v-if="billReconcileModal.open" class="action-dialog-backdrop" @click.self="closeBillReconcileModal">
+        <div class="action-dialog bill-reconcile-dialog" role="dialog" aria-modal="true" aria-label="导入微信账单对账">
+          <span class="dialog-kicker">WECHAT BILL RECONCILE</span>
+          <h2>导入微信商户平台账单自动对账</h2>
+          <p>上传从微信商户平台导出的「交易账单」或「资金账单」CSV（当前比对月份：{{ financeState.cashbookMonth }}，建议对交易账单时切换为「按支付日期」，对资金账单时切换为「按预计到账日」）。</p>
+          <label class="file-picker wide">
+            <span>选择微信账单 CSV 文件</span>
+            <Upload :size="17" :stroke-width="1.8" />
+            <input accept=".csv,text/csv" type="file" @change="handleBillCsvFile">
+            <em>{{ billReconcileModal.fileName || "支持标准微信商户平台 CSV（自动去除反引号与汇总尾行）" }}</em>
+          </label>
+          <p v-if="billReconcileModal.error" class="finance-warn-text">{{ billReconcileModal.error }}</p>
+          <template v-if="billReconcileModal.result">
+            <div class="bill-reconcile-kpis">
+              <span><small>账单类型</small><strong>{{ billReconcileModal.result.billTypeLabel }}</strong></span>
+              <span><small>完全一致</small><strong>{{ billReconcileModal.result.matchedExact.length }} 笔</strong></span>
+              <span><small>待校准（费率/到账日）</small><strong class="finance-warn-text">{{ billReconcileModal.result.matchedDiff.length }} 笔</strong></span>
+              <span><small>系统有 · 微信无</small><strong>{{ billReconcileModal.result.systemOnly.length }} 笔</strong></span>
+              <span><small>微信有 · 系统无</small><strong class="finance-warn-text">{{ billReconcileModal.result.wechatOnly.length }} 笔</strong></span>
+            </div>
+
+            <div v-if="billReconcileModal.result.matchedDiff.length" class="bill-reconcile-section">
+              <h3>待校准差异项（点击下方按钮可一键回填真实手续费与到账日）</h3>
+              <div class="bill-reconcile-table-wrap">
+                <table class="finance-sheet">
+                  <thead>
+                    <tr>
+                      <th>单号</th>
+                      <th>摘要</th>
+                      <th>系统日期 → 账单日期</th>
+                      <th>系统手续费 → 账单手续费</th>
+                      <th>系统净额 → 账单净额</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="d in billReconcileModal.result.matchedDiff" :key="d.overrideKey">
+                      <td class="mono-id">{{ d.orderNo || d.transactionId }}</td>
+                      <td>{{ d.summary }}</td>
+                      <td class="cell-center">{{ d.sysDate }} → {{ d.billDate || d.sysDate }}</td>
+                      <td class="cell-num">{{ money(d.sysFee) }} → <strong>{{ money(d.billFee) }}</strong></td>
+                      <td class="cell-num">{{ money(d.sysNet) }} → <strong>{{ money(d.billNet) }}</strong></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div v-if="billReconcileModal.result.wechatOnly.length" class="bill-reconcile-section">
+              <h3>微信账单有、系统当月未匹配（{{ billReconcileModal.result.wechatOnly.length }} 笔）</h3>
+              <div class="bill-reconcile-table-wrap">
+                <table class="finance-sheet">
+                  <thead>
+                    <tr><th>日期</th><th>商户单号</th><th>微信单号</th><th>状态</th><th>金额</th><th>手续费</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="w in billReconcileModal.result.wechatOnly.slice(0, 30)" :key="`${w.rowNo}-${w.transactionId}`">
+                      <td class="cell-center">{{ w.date }}</td>
+                      <td class="mono-id">{{ w.orderNo || '—' }}</td>
+                      <td class="mono-id">{{ w.transactionId || '—' }}</td>
+                      <td>{{ w.statusText }}</td>
+                      <td class="cell-num">{{ money(w.isRefund ? w.refundYuan : w.grossYuan) }}</td>
+                      <td class="cell-num">{{ money(w.feeYuan) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div v-if="billReconcileModal.result.systemOnly.length" class="bill-reconcile-section">
+              <h3>系统有、本次账单未出现（{{ billReconcileModal.result.systemOnly.length }} 笔，可能跨月结算或未同步发货）</h3>
+              <div class="bill-reconcile-table-wrap">
+                <table class="finance-sheet">
+                  <thead>
+                    <tr><th>日期</th><th>摘要</th><th>商户单号</th><th>客户</th><th>扫码额</th><th>发货同步</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="s in billReconcileModal.result.systemOnly.slice(0, 30)" :key="s.overrideKey">
+                      <td class="cell-center">{{ s.date }}</td>
+                      <td>{{ s.summary }}</td>
+                      <td class="mono-id">{{ s.orderNo || '—' }}</td>
+                      <td>{{ s.customerName || '—' }}</td>
+                      <td class="cell-num">{{ money(s.grossYuan || s.refundGrossYuan) }}</td>
+                      <td class="cell-center">{{ s.wxShippingUploaded ? '已同步' : '未同步' }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </template>
+          <div class="dialog-actions">
+            <button class="secondary-action" type="button" @click="closeBillReconcileModal">关闭</button>
+            <button
+              v-if="billReconcileModal.result && billReconcileModal.result.patches.length"
+              class="primary-action"
+              type="button"
+              :disabled="billReconcileModal.applying"
+              @click="applyBillReconcilePatches"
+            >{{ billReconcileModal.applying ? '批量回填中…' : `一键回填 ${billReconcileModal.result.patches.length} 笔真实手续费/到账日` }}</button>
+          </div>
+        </div>
+      </div>
+
       <div v-if="financeOverrideModal.open" class="action-dialog-backdrop" @click.self="closeFinanceOverrideModal">
         <form class="action-dialog" role="dialog" aria-modal="true" :aria-label="financeOverrideModal.title" @submit.prevent="saveFinanceOverrideForm" @keydown.esc.prevent="closeFinanceOverrideModal">
           <span class="dialog-kicker">FINANCE OVERRIDE</span>
@@ -9512,6 +10648,67 @@ onBeforeUnmount(() => {
             <button :class="[actionDialog.danger ? 'danger-action' : 'primary-action']" type="submit">{{ actionDialog.confirmText }}</button>
           </div>
         </form>
+      </div>
+      <div v-if="quickShip.open" class="quick-ship-backdrop" @click.self="closeQuickShipModal(false)">
+        <div class="quick-ship-card" role="dialog" aria-modal="true" aria-label="快捷录单号发货">
+          <div class="quick-ship-head">
+            <div>
+              <span class="dialog-kicker">快捷发货</span>
+              <h2>{{ quickShip.orderNo || "快递订单发货" }}</h2>
+            </div>
+            <button class="ghost-button small" type="button" @click="closeQuickShipModal(false)">关闭</button>
+          </div>
+          <p v-if="quickShip.loading" class="quick-ship-state">正在读取订单信息…</p>
+          <p v-if="quickShip.error" class="dialog-error" role="alert">{{ quickShip.error }}</p>
+          <p v-if="quickShip.notice" class="quick-ship-notice" role="status">{{ quickShip.notice }}</p>
+          <template v-if="quickShip.order">
+            <div class="quick-ship-meta">
+              <div><span>订单状态</span><strong>{{ quickShip.order.status }}</strong></div>
+              <div><span>微信发货</span><strong>{{ wxShippingStatusText(quickShip.order) }}</strong></div>
+              <div><span>实付金额</span><strong>¥{{ money(quickShip.order.total) }}</strong></div>
+              <div><span>收件人</span><strong>{{ quickShip.order.consignee || "-" }} {{ quickShip.order.phone || "" }}</strong></div>
+              <div class="wide"><span>收货地址</span><strong>{{ quickShip.order.address || "-" }}</strong></div>
+              <div class="wide">
+                <span>商品明细</span>
+                <strong>{{ (quickShip.order.items || []).map((i) => `${i.name || '商品'}×${i.quantity || 1}`).join("、") || "-" }}</strong>
+              </div>
+            </div>
+            <form v-if="quickShip.order.status === '待发货' && hasPermission('order.write')" class="quick-ship-form" @submit.prevent="submitQuickShip">
+              <label>
+                <span>快递公司</span>
+                <select v-model="quickShip.trackingCompany">
+                  <option v-for="item in EXPRESS_COMPANY_OPTIONS" :key="item.code" :value="item.code">{{ item.label }}（{{ item.code }}）</option>
+                </select>
+              </label>
+              <label>
+                <span>快递单号（粘贴可自动识别常见快递）</span>
+                <input
+                  v-model="quickShip.trackingNo"
+                  placeholder="请输入或粘贴快递单号"
+                  autocomplete="off"
+                  @input="onQuickShipTrackingInput"
+                  required
+                >
+              </label>
+              <button class="primary-action quick-ship-submit" type="submit" :disabled="quickShip.submitting">
+                {{ quickShip.submitting ? "正在同步微信…" : "确认发货并同步微信" }}
+              </button>
+            </form>
+            <div v-else class="quick-ship-done">
+              <p v-if="quickShip.order.trackingNo">已录单号：{{ quickShip.order.trackingCompany || "" }} {{ quickShip.order.trackingNo }}</p>
+              <button
+                v-if="hasPermission('order.write') && quickShip.order.transactionId && !quickShip.order.wxShippingUploaded"
+                class="primary-action quick-ship-submit"
+                type="button"
+                :disabled="quickShip.submitting"
+                @click="retryQuickShipWx"
+              >{{ quickShip.submitting ? "同步中…" : "重试同步微信发货" }}</button>
+            </div>
+          </template>
+          <div class="quick-ship-foot">
+            <button class="secondary-action" type="button" @click="closeQuickShipModal(true)">在完整后台中查看</button>
+          </div>
+        </div>
       </div>
       <div v-if="state.loading" class="loading-mask">{{ state.loading }}</div>
       <div :class="['toast', { show: toast.show }]" role="status" aria-live="polite">{{ toast.text }}</div>

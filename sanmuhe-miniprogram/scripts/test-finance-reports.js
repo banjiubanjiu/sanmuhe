@@ -1,7 +1,10 @@
 const assert = require("assert");
+const path = require("path");
+const { pathToFileURL } = require("url");
 const {
   buildMemberFinanceReport,
   buildWechatCashbookReport,
+  buildMonthlyReconciliationSummary,
   estimateSettlement
 } = require("../cloudfunctions/manageOperations/financeReports");
 
@@ -286,4 +289,124 @@ const {
   assert.strictEqual(shareSum, 100);
 }
 
-console.log("finance & analytics reports regression: ok");
+// 8. 验证月度三表总勾稽 + 客户/凭证/潜在冻结字段 + 勾稽差额定位
+{
+  const members = [
+    { _id: "m20", _openid: "o20", name: "林清", phone: "13800138000", cardNo: "SMH 000020", createdAt: "2026-09-01T09:00:00+08:00", status: "active" }
+  ];
+  // 9 月充 500 送 100 (+600)，10 月余额买茶 200 (-200)，10 月微信直付买茶 300（未上传发货 -> 潜在冻结）
+  const wallets = [{ _id: "w20", _openid: "o20", memberId: "m20", balanceFen: 40000, principalBalanceFen: 33333, bonusBalanceFen: 6667 }];
+  const recharges = [
+    { _id: "rc20", _openid: "o20", memberId: "m20", orderNo: "RC20", payStatus: "paid", principalFen: 50000, bonusFen: 10000, creditFen: 60000, payAmountFen: 50000, transactionId: "tx_rc20", wxShippingUploaded: true, paidAt: "2026-09-10T10:00:00+08:00" }
+  ];
+  const ledger = [
+    { _id: "l20_1", _openid: "o20", walletId: "w20", type: "wechat_recharge", status: "posted", amountFen: 60000, principalFen: 50000, bonusFen: 10000, createdAt: "2026-09-10T10:00:00+08:00" },
+    { _id: "l20_2", _openid: "o20", walletId: "w20", type: "order_payment", status: "posted", amountFen: -20000, principalFen: -16667, bonusFen: -3333, createdAt: "2026-10-05T14:00:00+08:00" }
+  ];
+  const orders = [
+    { _id: "o20_bal", _openid: "o20", orderNo: "SMH20B", payMode: "balance", payStatus: "paid", status: "已完成", total: 200, paidAt: "2026-10-05T14:00:00+08:00", items: [{ id: "t1", type: "tea", name: "白茶", quantity: 1, lineTeaCostYuan: 80 }] },
+    { _id: "o20_wx", _openid: "o20", orderNo: "SMH20W", payMode: "wechat", payStatus: "paid", status: "已付款", deliveryMethod: "onsite", bizType: "onsite", consignee: "到店顾客", phone: "现场", total: 300, transactionId: "tx_o20w", wxShippingUploaded: false, paidAt: "2026-10-12T10:00:00+08:00", items: [{ id: "d1", type: "drink", name: "大红袍", quantity: 2, lineTeaCostYuan: 30 }] }
+  ];
+
+  const overview = buildMonthlyReconciliationSummary({
+    members, wallets, recharges, ledger, orders, reservations: [], signups: [],
+    teaProducts: [], drinks: [], giftBoxPlans: [], overrides: [],
+    month: "2026-10", wechatFeeRatePercent: 0.54
+  });
+
+  // 微信直付 300，手续费 1.62，净入账 298.38，且标记 1 笔潜在冻结
+  assert.strictEqual(overview.wechatCash.directConsumeGrossYuan, 300);
+  assert.strictEqual(overview.wechatCash.feeNetYuan, 1.62);
+  assert.strictEqual(overview.wechatCash.netCashPaidYuan, 298.38);
+  assert.strictEqual(overview.wechatCash.potentialFrozenCount, 1);
+  assert.strictEqual(overview.wechatCash.potentialFrozenYuan, 300);
+  // 储值期初 600，消费 200，期末 400，钱包平账
+  assert.strictEqual(overview.memberLiability.openingBalanceYuan, 600);
+  assert.strictEqual(overview.memberLiability.balanceConsumeNetYuan, 200);
+  assert.strictEqual(overview.memberLiability.closingBalanceYuan, 400);
+  assert.strictEqual(overview.checks.walletBalanced, true);
+  // 权责净营收 = 微信直付 300 + 余额消费 200 = 500；成本 = 80 + 30 = 110；毛利 = 390
+  assert.strictEqual(overview.accrualRevenue.netRevenueYuan, 500);
+  assert.strictEqual(overview.accrualRevenue.totalCostYuan, 110);
+  assert.strictEqual(overview.accrualRevenue.estimatedGrossProfitYuan, 390);
+  assert.strictEqual(overview.checks.cashBridgeBalanced, true);
+  assert.strictEqual(overview.checks.revenueBridgeBalanced, true);
+
+  // 验证出纳日记账已自动补全会员姓名/手机号（替换掉「到店顾客 · 现场」）与潜在冻结标识
+  const cb20 = buildWechatCashbookReport({
+    members, recharges, orders, reservations: [], signups: [],
+    teaProducts: [], drinks: [], giftBoxPlans: [], overrides: [],
+    month: "2026-10", dateField: "paid", openingBalanceYuan: 0, wechatFeeRatePercent: 0.54
+  });
+  assert.strictEqual(cb20.rows.length, 1);
+  assert.strictEqual(cb20.rows[0].customerName, "林清");
+  assert.strictEqual(cb20.rows[0].customerPhone, "13800138000");
+  assert.strictEqual(cb20.rows[0].isPotentialFrozen, true);
+  assert.strictEqual(cb20.summary.unshippedWxCount, 1);
+}
+
+// 9. 验证微信商户平台账单 CSV 解析与自动对账（交易账单 + 资金账单）
+(async () => {
+  const reconcileMod = await import(pathToFileURL(path.resolve(__dirname, "../../admin-panel/admin-src/src/wechatBillReconcile.js")).href);
+  const { parseWechatBillCsv, reconcileWechatBill } = reconcileMod;
+
+  const tradeCsv = [
+    "\uFEFF交易时间,公众账号ID,商户号,特约商户号,设备号,微信订单号,商户订单号,用户标识,交易类型,交易状态,付款银行,货币种类,应结订单金额,代金券金额,微信退款单号,商户退款单号,退款金额,充值券退款金额,退款类型,退款状态,商品名称,商户数据包,手续费,费率,订单金额,申请退款金额,费率备注",
+    "`2026-10-12 10:00:00,`wx1,`mch1,`0,`,`4200001001,`SMH1001,`o1,`JSAPI,`SUCCESS,`OTHERS,`CNY,`500.00,`0.00,`0,`0,`0.00,`0.00,`,`,`禾煦会员充值,`,`3.00000,`0.60%,`500.00,`0.00,`",
+    "`2026-10-13 11:00:00,`wx1,`mch1,`0,`,`4200009999,`SMH9999,`o9,`JSAPI,`SUCCESS,`OTHERS,`CNY,`88.00,`0.00,`0,`0,`0.00,`0.00,`,`,`线下收款,`,`0.53000,`0.60%,`88.00,`0.00,`",
+    "总交易单数,应结订单总金额,申请退款总金额,充值券退款总金额,手续费总金额,订单总金额,申请退款总金额",
+    "`2,`588.00,`0.00,`0.00,`3.53000,`588.00,`0.00"
+  ].join("\n");
+
+  const parsed = parseWechatBillCsv(tradeCsv);
+  assert.strictEqual(parsed.billType, "trade");
+  assert.strictEqual(parsed.entries.length, 2);
+
+  const sysRows = [
+    { overrideKey: "recharge:r1", sourceType: "recharge", orderNo: "SMH1001", transactionId: "4200001001", date: "2026-10-14", settlementDate: "2026-10-14", grossYuan: 500, feeYuan: 2.7, incomeYuan: 497.3, expenseYuan: 0 },
+    { overrideKey: "order:o2", sourceType: "order", orderNo: "SMH1002", transactionId: "4200001002", date: "2026-10-15", settlementDate: "2026-10-15", grossYuan: 120, feeYuan: 0.65, incomeYuan: 119.35, expenseYuan: 0 }
+  ];
+  const res = reconcileWechatBill(parsed, sysRows);
+  assert.strictEqual(res.matchedExact.length, 0);
+  assert.strictEqual(res.matchedDiff.length, 1);
+  assert.strictEqual(res.matchedDiff[0].billFee, 3);
+  assert.strictEqual(res.patches.length, 1);
+  assert.strictEqual(res.patches[0].feeYuan, 3);
+  assert.strictEqual(res.patches[0].incomeYuan, 497);
+  assert.strictEqual(res.wechatOnly.length, 1);
+  assert.strictEqual(res.wechatOnly[0].orderNo, "SMH9999");
+  assert.strictEqual(res.systemOnly.length, 1);
+  assert.strictEqual(res.systemOnly[0].orderNo, "SMH1002");
+
+  // 10. 验证 buildMemberFinanceReport 支持按精确日期区间（startDate / endDate）过滤与期末余额计算
+  {
+    const members = [{ _id: "md1", _openid: "od1", name: "测试茶客", createdAt: "2026-10-01T09:00:00+08:00", status: "active" }];
+    const wallets = [{ _id: "wd1", _openid: "od1", memberId: "md1", balanceFen: 20000, principalBalanceFen: 16667, bonusBalanceFen: 3333 }];
+    const recharges = [{ _id: "rcd1", _openid: "od1", memberId: "md1", payStatus: "paid", principalFen: 50000, bonusFen: 10000, creditFen: 60000, paidAt: "2026-10-05T10:00:00+08:00" }];
+    const orders = [
+      { _id: "od_1", _openid: "od1", orderNo: "O1", payStatus: "paid", payMode: "balance", status: "已完成", total: 100, paidAt: "2026-10-10T10:00:00+08:00", items: [] },
+      { _id: "od_2", _openid: "od1", orderNo: "O2", payStatus: "paid", payMode: "balance", status: "已完成", total: 300, paidAt: "2026-10-20T10:00:00+08:00", items: [] }
+    ];
+    const ledger = [
+      { _id: "ld1", _openid: "od1", walletId: "wd1", type: "wechat_recharge", status: "posted", amountFen: 60000, principalFen: 50000, bonusFen: 10000, createdAt: "2026-10-05T10:00:00+08:00" },
+      { _id: "ld2", _openid: "od1", walletId: "wd1", type: "order_payment", status: "posted", amountFen: -10000, principalFen: -8333, bonusFen: -1667, createdAt: "2026-10-10T10:00:00+08:00" },
+      { _id: "ld3", _openid: "od1", walletId: "wd1", type: "order_payment", status: "posted", amountFen: -30000, principalFen: -25000, bonusFen: -5000, createdAt: "2026-10-20T10:00:00+08:00" }
+    ];
+    const rep = buildMemberFinanceReport({
+      members, wallets, recharges, ledger, orders, reservations: [], signups: [],
+      teaProducts: [], drinks: [], giftBoxPlans: [], overrides: [],
+      startDate: "2026-10-01", endDate: "2026-10-15"
+    });
+    assert.strictEqual(rep.startDate, "2026-10-01");
+    assert.strictEqual(rep.endDate, "2026-10-15");
+    assert.strictEqual(rep.summary.totalRechargePrincipal, 500);
+    assert.strictEqual(rep.summary.totalConsumption, 100);
+    assert.strictEqual(rep.summary.endingBalance, 500);
+    assert.strictEqual(rep.summary.reconciliationDiffCount, 0);
+  }
+
+  console.log("finance, analytics & wechat-bill reconcile regression: ok");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
