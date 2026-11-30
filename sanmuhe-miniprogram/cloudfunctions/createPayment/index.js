@@ -733,6 +733,7 @@ async function refundReservation(event, openid, source) {
   const refundPayload = {
     out_refund_no: outRefundNo,
     reason,
+    ...(config.notifyUrl ? { notify_url: config.notifyUrl } : {}),
     amount: {
       refund: refundFee,
       total: totalFee,
@@ -1051,6 +1052,9 @@ async function createRechargePayment(event, openid, config) {
       _openid: openid,
       orderNo,
       memberId: member._id,
+      memberName: cleanText(member.name || member.nickName || member.nickname, 40),
+      memberPhone: cleanText(member.phone, 30),
+      memberCardNo: cleanText(member.cardNo, 40),
       planId: plan.id,
       planTitle: plan.title,
       principalFen,
@@ -2117,6 +2121,363 @@ async function refundEventSignup(event, openid, source) {
   }
 }
 
+async function loadOrderForRefund(orderId, orderNo) {
+  await ensureCollection("orders");
+  if (orderId) {
+    const res = await db.collection("orders").doc(orderId).get().catch(() => null);
+    if (res && res.data) return res.data;
+  }
+  if (orderNo) {
+    const res = await db.collection("orders").where({ orderNo }).limit(1).get().catch(() => null);
+    if (res && res.data && res.data[0]) return res.data[0];
+  }
+  return null;
+}
+
+/**
+ * 会员余额支付商品/堂饮订单原路退款（全额或部分）：
+ * - 按原扣款流水（wallet_ledger `order_${orderNo}`）中的本金/赠送比例精确回退；
+ * - 事务写入 wallet_accounts + wallet_ledger (`order_refund`) + orders，防重复退款。
+ */
+async function refundOrderBalance(event, row) {
+  await Promise.all([ensureCollection("wallet_accounts"), ensureCollection("wallet_ledger")]);
+  const totalFee = Math.round(numberField(row.total) * 100);
+  const paymentLedgerId = `order_${row.orderNo}`;
+  let fallbackWalletId = "";
+  const wRes = await db.collection("wallet_accounts").where({ _openid: row._openid, status: "active" }).limit(1).get();
+  if (wRes && wRes.data && wRes.data[0]) {
+    fallbackWalletId = wRes.data[0]._id;
+  }
+
+  const result = await db.runTransaction(async (transaction) => {
+    const latestRes = await transaction.collection("orders").doc(row._id).get();
+    const current = latestRes && latestRes.data;
+    if (!current) {
+      throw paymentError("ORDER_NOT_FOUND", "订单不存在");
+    }
+    const ps = String(current.payStatus || "").toLowerCase();
+    if (ps === "refunded") {
+      return {
+        ok: true,
+        alreadyRefunded: true,
+        orderId: row._id,
+        orderNo: current.orderNo,
+        payStatus: "refunded",
+        refundChannel: "balance",
+        refundAmount: numberField(current.refundAmount) || totalFee / 100
+      };
+    }
+    if (!["paid", "partial_refunded", "refunding"].includes(ps)) {
+      throw paymentError("ORDER_NOT_REFUNDABLE", `订单当前支付状态不可退款（${current.payStatus || "未知"}）`);
+    }
+
+    const alreadyRefundedFen = Math.round(numberField(current.refundAmount) * 100);
+    const { refundFee } = resolveReservationRefundFen(event, totalFee, alreadyRefundedFen);
+    if (totalFee <= 0 || refundFee <= 0) {
+      throw paymentError("NO_REFUNDABLE_AMOUNT", "该订单已无剩余可退金额");
+    }
+
+    const payLedgerRes = await transaction.collection("wallet_ledger").doc(paymentLedgerId).get().catch(() => null);
+    const paymentLedger = payLedgerRes && payLedgerRes.data;
+    const walletId = (paymentLedger && paymentLedger.walletId) || fallbackWalletId;
+    if (!walletId) {
+      throw paymentError("WALLET_NOT_FOUND", "未找到会员余额账户，无法退回余额");
+    }
+
+    const walletRes = await transaction.collection("wallet_accounts").doc(walletId).get();
+    const wallet = walletRes && walletRes.data;
+    if (!wallet) {
+      throw paymentError("WALLET_NOT_FOUND", "未找到会员余额账户");
+    }
+
+    let principalPaidFen = totalFee;
+    let bonusPaidFen = 0;
+    if (paymentLedger && (paymentLedger.principalFen !== undefined || paymentLedger.bonusFen !== undefined)) {
+      principalPaidFen = Math.abs(Math.round(numberField(paymentLedger.principalFen)));
+      bonusPaidFen = Math.abs(Math.round(numberField(paymentLedger.bonusFen)));
+    } else if (current.walletPayment && (current.walletPayment.principalFen !== undefined || current.walletPayment.bonusFen !== undefined)) {
+      principalPaidFen = Math.abs(Math.round(numberField(current.walletPayment.principalFen)));
+      bonusPaidFen = Math.abs(Math.round(numberField(current.walletPayment.bonusFen)));
+    }
+    if (principalPaidFen + bonusPaidFen !== totalFee) {
+      principalPaidFen = Math.min(totalFee, principalPaidFen);
+      bonusPaidFen = Math.max(0, totalFee - principalPaidFen);
+    }
+
+    const refundSplit = splitWalletRefund(principalPaidFen, bonusPaidFen, alreadyRefundedFen, refundFee);
+    const balanceBeforeFen = Math.round(numberField(wallet.balanceFen));
+    const cumulativeFen = alreadyRefundedFen + refundFee;
+    const fullyRefunded = cumulativeFen >= totalFee;
+    const refundLedgerId = `order_refund_${crypto
+      .createHash("sha256")
+      .update(`${current.orderNo || row._id}:${alreadyRefundedFen}:${refundFee}`)
+      .digest("hex")
+      .slice(0, 24)}`;
+
+    await transaction.collection("wallet_accounts").doc(walletId).update({
+      data: {
+        balanceFen: _.inc(refundFee),
+        principalBalanceFen: _.inc(refundSplit.principalFen),
+        bonusBalanceFen: _.inc(refundSplit.bonusFen),
+        totalSpentFen: _.inc(-refundFee),
+        totalRefundedFen: _.inc(refundFee),
+        updatedAt: db.serverDate()
+      }
+    });
+    await transaction.collection("wallet_ledger").doc(refundLedgerId).set({
+      data: {
+        _openid: current._openid || "",
+        walletId,
+        memberId: (paymentLedger && paymentLedger.memberId) || current.memberId || "",
+        orderId: row._id,
+        orderNo: current.orderNo || "",
+        relatedLedgerId: paymentLedger ? paymentLedgerId : "",
+        type: "order_refund",
+        amountFen: refundFee,
+        principalFen: refundSplit.principalFen,
+        bonusFen: refundSplit.bonusFen,
+        status: "posted",
+        balanceAfterFen: balanceBeforeFen + refundFee,
+        reason: cleanText(event.reason || "订单售后退款", 120),
+        adminName: cleanText(event.operator, 60),
+        createdAt: db.serverDate(),
+        updatedAt: db.serverDate()
+      }
+    });
+    const orderPatch = {
+      payStatus: fullyRefunded ? "refunded" : "partial_refunded",
+      refundStatus: "SUCCESS",
+      refundChannel: "balance",
+      refundAmount: Math.round(cumulativeFen) / 100,
+      lastRefundAmount: Math.round(refundFee) / 100,
+      refundPrincipalFen: _.inc(refundSplit.principalFen),
+      refundBonusFen: _.inc(refundSplit.bonusFen),
+      lastWalletRefundLedgerId: refundLedgerId,
+      refundedAt: db.serverDate(),
+      refundLastAttemptAt: db.serverDate(),
+      refundError: _.remove(),
+      afterSaleStatus: "已退款",
+      updatedAt: db.serverDate()
+    };
+    if (fullyRefunded) {
+      orderPatch.status = "已退款";
+    }
+    await transaction.collection("orders").doc(row._id).update({ data: orderPatch });
+
+    return {
+      ok: true,
+      orderId: row._id,
+      orderNo: current.orderNo || "",
+      payStatus: fullyRefunded ? "refunded" : "partial_refunded",
+      refundStatus: "SUCCESS",
+      refundChannel: "balance",
+      refundAmount: Math.round(cumulativeFen) / 100,
+      lastRefundAmount: Math.round(refundFee) / 100,
+      refundPrincipalYuan: refundSplit.principalFen / 100,
+      refundBonusYuan: refundSplit.bonusFen / 100,
+      partial: !fullyRefunded,
+      balanceAfterFen: balanceBeforeFen + refundFee,
+      refundLedgerId
+    };
+  });
+
+  return transactionValue(result);
+}
+
+/**
+ * 商品/堂饮订单原路退款（管理后台售后发起，仅允许可信云函数互调）
+ * 支持微信支付原路退款（全额/部分）及会员余额按原比例退款（全额/部分）。
+ */
+async function refundOrder(event, openid, source) {
+  const isTrustedCloudCall = !openid && String(source || "").indexOf("wx_cloud_callfunction") === 0;
+  if (!isTrustedCloudCall) {
+    return { ok: false, message: "仅允许后台审核通过后发起订单退款" };
+  }
+
+  const orderId = cleanText(event.orderId || event.id, 80);
+  const orderNo = cleanText(event.orderNo, 40);
+  const row = await loadOrderForRefund(orderId, orderNo);
+  if (!row) {
+    return { ok: false, message: "订单不存在" };
+  }
+  const ps = String(row.payStatus || "").toLowerCase();
+  if (ps === "refunded") {
+    return {
+      ok: true,
+      alreadyRefunded: true,
+      orderId: row._id,
+      orderNo: row.orderNo || "",
+      payStatus: "refunded",
+      refundChannel: row.refundChannel || row.payMode || "",
+      refundAmount: numberField(row.refundAmount) || numberField(row.total)
+    };
+  }
+  if (!["paid", "partial_refunded", "refunding"].includes(ps)) {
+    return {
+      ok: false,
+      message: `订单当前支付状态不可退款（${row.payStatus || "未支付"}）`
+    };
+  }
+
+  const payMode = normalizePayMode(row.payMode) || (row.transactionId ? "wechat" : "");
+  if (payMode === "balance") {
+    try {
+      return await refundOrderBalance(event, row);
+    } catch (error) {
+      return {
+        ok: false,
+        code: (error && error.code) || "BALANCE_REFUND_FAILED",
+        message: (error && error.message) || "余额退款失败，请重试"
+      };
+    }
+  }
+  if (payMode !== "wechat") {
+    return {
+      ok: false,
+      code: "NON_ONLINE_ORDER",
+      message: "该订单非微信支付或会员余额支付，请人工线下处理退款"
+    };
+  }
+
+  let config;
+  try {
+    config = getPayConfig();
+  } catch (error) {
+    return { ok: false, code: "PAY_CONFIG_ERROR", message: error.message || "微信支付配置不可用" };
+  }
+
+  const totalFee = Math.round(numberField(row.total) * 100);
+  const alreadyRefundedFen = Math.round(numberField(row.refundAmount) * 100);
+  let refundFee;
+  try {
+    refundFee = resolveReservationRefundFen(event, totalFee, alreadyRefundedFen).refundFee;
+  } catch (error) {
+    return { ok: false, code: error.code || "INVALID_REFUND_AMOUNT", message: error.message };
+  }
+  if (totalFee <= 0 || refundFee <= 0) {
+    return { ok: false, message: "该订单无可退金额" };
+  }
+
+  const prevPayStatus = ps === "partial_refunded" ? "partial_refunded" : "paid";
+  const claim = await db.collection("orders").where({
+    _id: row._id,
+    payStatus: _.in(["paid", "partial_refunded", "refunding"])
+  }).update({
+    data: {
+      payStatus: "refunding_pending",
+      refundLockedAt: db.serverDate(),
+      updatedAt: db.serverDate()
+    }
+  });
+  if (dbUpdatedCount(claim) === 0) {
+    return { ok: false, code: "REFUND_IN_PROGRESS", message: "该订单正在退款处理中，请勿重复操作" };
+  }
+
+  const outRefundNo = createRefundOutNo(row.orderNo || row._id);
+  const reason = cleanText(event.reason || "订单售后退款", 80) || "订单售后退款";
+  const refundPayload = {
+    out_refund_no: outRefundNo,
+    reason,
+    ...(config.notifyUrl ? { notify_url: config.notifyUrl } : {}),
+    amount: {
+      refund: refundFee,
+      total: totalFee,
+      currency: "CNY"
+    }
+  };
+  if (row.transactionId) {
+    refundPayload.transaction_id = cleanText(row.transactionId, 64);
+  } else {
+    refundPayload.out_trade_no = cleanText(row.orderNo, 32);
+  }
+
+  try {
+    const response = await requestWechatPayPost(
+      config,
+      "/v3/refund/domestic/refunds",
+      refundPayload,
+      { failLabel: "微信订单退款失败" }
+    );
+    const cumulativeFen = alreadyRefundedFen + refundFee;
+    const fullyRefunded = cumulativeFen >= totalFee;
+    const nextPayStatus = fullyRefunded ? "refunded" : "partial_refunded";
+    const orderPatch = {
+      payStatus: nextPayStatus,
+      refundStatus: response.status || "SUCCESS",
+      refundChannel: "wechat",
+      refundId: response.refund_id || "",
+      outRefundNo,
+      refundAmount: Math.round(cumulativeFen) / 100,
+      lastRefundAmount: Math.round(refundFee) / 100,
+      refundedAt: db.serverDate(),
+      refundLastAttemptAt: db.serverDate(),
+      refundError: _.remove(),
+      afterSaleStatus: "已退款",
+      updatedAt: db.serverDate()
+    };
+    if (fullyRefunded) {
+      orderPatch.status = "已退款";
+    }
+    await db.collection("orders").doc(row._id).update({ data: orderPatch });
+    return {
+      ok: true,
+      orderId: row._id,
+      orderNo: row.orderNo || "",
+      payStatus: nextPayStatus,
+      refundStatus: response.status || "SUCCESS",
+      refundChannel: "wechat",
+      refundId: response.refund_id || "",
+      outRefundNo,
+      refundAmount: Math.round(cumulativeFen) / 100,
+      lastRefundAmount: Math.round(refundFee) / 100,
+      partial: !fullyRefunded
+    };
+  } catch (error) {
+    const msg = (error && error.message) || "微信订单退款失败";
+    if (/已退款|RESOURCE_ALREADY_EXISTS|已存在|FREQUENCY/i.test(msg)) {
+      const cumulativeFen = alreadyRefundedFen + refundFee;
+      const fullyRefunded = cumulativeFen >= totalFee;
+      const nextPayStatus = fullyRefunded ? "refunded" : "partial_refunded";
+      const orderPatch = {
+        payStatus: nextPayStatus,
+        refundStatus: "EXISTING",
+        refundChannel: "wechat",
+        refundError: msg.slice(0, 200),
+        refundAmount: Math.round(cumulativeFen) / 100,
+        refundedAt: db.serverDate(),
+        afterSaleStatus: "已退款",
+        updatedAt: db.serverDate()
+      };
+      if (fullyRefunded) orderPatch.status = "已退款";
+      await db.collection("orders").doc(row._id).update({ data: orderPatch });
+      return {
+        ok: true,
+        alreadyRefunded: true,
+        orderId: row._id,
+        orderNo: row.orderNo || "",
+        payStatus: nextPayStatus,
+        refundChannel: "wechat",
+        refundAmount: Math.round(cumulativeFen) / 100,
+        message: msg
+      };
+    }
+    await db.collection("orders").doc(row._id).update({
+      data: {
+        payStatus: prevPayStatus,
+        refundStatus: "FAILED",
+        refundError: msg.slice(0, 200),
+        refundLastAttemptAt: db.serverDate(),
+        updatedAt: db.serverDate()
+      }
+    }).catch(() => null);
+    return {
+      ok: false,
+      code: "WECHAT_REFUND_FAILED",
+      message: msg
+    };
+  }
+}
+
 function resolveExpireAt(order) {
   let expireAt = order && order.lockedUntil
     ? new Date(order.lockedUntil)
@@ -2508,12 +2869,16 @@ exports.main = async (event = {}) => {
     const reservationRefundRequest = event.action === "refundReservation" || event.kind === "reservationRefund";
     const eventSignupRequest = event.kind === "eventSignup" || event.action === "createEventSignupPayment";
     const eventSignupRefundRequest = event.action === "refundEventSignup" || event.kind === "eventSignupRefund";
+    const orderRefundRequest = event.action === "refundOrder" || event.kind === "orderRefund";
     if (rechargeRequest && !isRealPaymentEnabled()) {
       return { ok: false, code: "REAL_RECHARGE_DISABLED", message: "会员真实充值尚未开放" };
     }
     if (rechargeRequest) {
       const config = getPayConfig();
       return await createRechargePayment(event, OPENID, config);
+    }
+    if (orderRefundRequest) {
+      return await refundOrder(event, OPENID, SOURCE);
     }
     if (reservationRefundRequest) {
       return await refundReservation(event, OPENID, SOURCE);

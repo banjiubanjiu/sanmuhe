@@ -134,6 +134,41 @@ Page({
     this.loadOrder(lookup);
   },
 
+  onShow() {
+    this.consumeWxOrderConfirmResult();
+  },
+
+  consumeWxOrderConfirmResult() {
+    const app = getApp({ allowDefault: true });
+    const pending = app && app.globalData && app.globalData.pendingOrderConfirm;
+    if (!pending) {
+      return;
+    }
+    const order = this.data.order;
+    const isFresh = Date.now() - Number(pending.at || 0) <= 60 * 1000;
+    const txMatch = !pending.transactionId || (order && order.transactionId === pending.transactionId);
+    if (!isFresh || (!this._awaitingWxOrderConfirm && !txMatch)) {
+      return;
+    }
+    app.globalData.pendingOrderConfirm = null;
+    this._awaitingWxOrderConfirm = false;
+    if (pending.status === "success") {
+      if (order && order.status === "已发货") {
+        this.runAction("confirmReceipt", {}, "已确认收货");
+      } else {
+        this.loadOrder({ silent: true });
+      }
+      return;
+    }
+    if (pending.status === "cancel") {
+      wx.showToast({ title: "未完成确认收货", icon: "none" });
+      return;
+    }
+    if (pending.status === "fail") {
+      wx.showToast({ title: "确认收货未完成，请稍后重试", icon: "none" });
+    }
+  },
+
   goBack() {
     const pages = getCurrentPages();
     if (pages.length > 1) {
@@ -309,10 +344,7 @@ Page({
     });
   },
 
-  confirmReceipt() {
-    if (this.data.submitting || !this.data.order) {
-      return;
-    }
+  confirmReceiptLocally() {
     wx.showModal({
       title: "确认已经收到商品？",
       content: "确认后订单将完成，如商品存在问题请先申请售后。",
@@ -324,6 +356,32 @@ Page({
         }
       }
     });
+  },
+
+  confirmReceipt() {
+    if (this.data.submitting || !this.data.order) {
+      return;
+    }
+    const order = this.data.order;
+    // 微信支付且已同步微信发货的订单，优先调起微信官方「确认收货」组件，客户确认后资金立即结算
+    if (order.transactionId && order.wxShippingUploaded === true && typeof wx.openBusinessView === "function") {
+      this._awaitingWxOrderConfirm = true;
+      wx.openBusinessView({
+        businessType: "weappOrderConfirm",
+        extraData: {
+          transaction_id: String(order.transactionId)
+        },
+        success: () => {
+          // 实际确认结果由 App.onShow 捕获并在页面 onShow 中同步本地订单状态
+        },
+        fail: () => {
+          this._awaitingWxOrderConfirm = false;
+          this.confirmReceiptLocally();
+        }
+      });
+      return;
+    }
+    this.confirmReceiptLocally();
   },
 
   toggleAfterSale() {

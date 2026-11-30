@@ -895,12 +895,18 @@ async function getMemberDiscount(openid, settings, cleanItems) {
   await ensureCollection("members");
   const levels = getLevelRules(settings);
   let totalSpend = 0;
+  let member = null;
   try {
-    const existing = await db.collection("members").where({ _openid: openid }).limit(1).get();
-    const member = existing.data && existing.data[0];
-    if (!member || member.status !== "active" || !member.phone) {
+    const existing = await db.collection("members").where({ _openid: openid }).limit(20).get();
+    const rows = existing.data || [];
+    member = rows.find((item) => item && item.status === "active" && item.phone) || null;
+    if (!member) {
       return {
         isMember: false,
+        _id: "",
+        name: "",
+        phone: "",
+        cardNo: "",
         tier: "普通顾客",
         discountRate: 1,
         eligibleSubtotal: 0,
@@ -911,6 +917,10 @@ async function getMemberDiscount(openid, settings, cleanItems) {
   } catch (error) {
     return {
       isMember: false,
+      _id: "",
+      name: "",
+      phone: "",
+      cardNo: "",
       tier: "普通顾客",
       discountRate: 1,
       eligibleSubtotal: 0,
@@ -927,6 +937,10 @@ async function getMemberDiscount(openid, settings, cleanItems) {
 
   return {
     isMember: true,
+    _id: member._id || "",
+    name: cleanText(member.name || member.nickName || member.nickname, 40),
+    phone: cleanText(member.phone, 30),
+    cardNo: cleanText(member.cardNo, 40),
     tier: level.tier,
     discountRate,
     eligibleSubtotal,
@@ -1518,17 +1532,32 @@ exports.main = async (event = {}) => {
     const onsiteOrder = isOnsiteOrder(event, deliveryMethod) || deliveryMethod === "onsite";
     const tableNo = extractTableNo(event, cleanItems);
     const orderRemark = buildOrderRemark(tableNo, event.remark);
-    let consignee = cleanText(event.consignee || event.pickupName, 40) || (onsiteOrder ? "到店顾客" : "");
-    // 现场点单允许非手机号占位；自提优先用已绑定手机号。
-    let phone = cleanText(event.phone || event.pickupPhone, 30) || (onsiteOrder ? "现场" : "");
-    if (!onsiteOrder && deliveryMethod === "pickup" && !/^1\d{10}$/.test(phone)) {
-      const boundPhone = await loadBoundPhone(OPENID);
-      if (boundPhone) {
-        phone = boundPhone;
+    const settings = await readSettings();
+    const member = await getMemberDiscount(OPENID, settings, cleanItems);
+
+    let consignee = cleanText(event.consignee || event.pickupName, 40);
+    let phone = cleanText(event.phone || event.pickupPhone, 30);
+    // 自动带入已开通会员姓名/手机号，避免堂饮与自提单全是「到店顾客 · 现场」导致财务查账认不出人
+    if (!consignee || consignee === "到店顾客" || consignee === "顾客") {
+      if (member.isMember && member.name) {
+        consignee = member.name;
+      } else if (onsiteOrder) {
+        consignee = "到店顾客";
+      } else if (deliveryMethod === "pickup") {
+        consignee = "顾客";
       }
     }
-    if (!onsiteOrder && deliveryMethod === "pickup" && !consignee) {
-      consignee = "顾客";
+    if (!/^1\d{10}$/.test(phone)) {
+      if (member.isMember && member.phone) {
+        phone = member.phone;
+      } else {
+        const boundPhone = await loadBoundPhone(OPENID);
+        if (boundPhone) {
+          phone = boundPhone;
+        } else if (onsiteOrder && !phone) {
+          phone = "现场";
+        }
+      }
     }
     const address = cleanText(event.address, 180);
     // 微信 chooseAddress 结构化字段（便于履约/物流）
@@ -1562,8 +1591,6 @@ exports.main = async (event = {}) => {
     const lockedUntil = wechatPay
       ? new Date(Date.now() + LOCK_MINUTES * 60 * 1000)
       : null;
-    const settings = await readSettings();
-    const member = await getMemberDiscount(OPENID, settings, cleanItems);
     const memberDiscount = Math.min(subtotal, member.discount);
     const discountedSubtotal = Math.max(0, subtotal - memberDiscount);
     const shippingFee = calculateShippingFee(onsiteOrder ? "onsite" : deliveryMethod, discountedSubtotal);
@@ -1598,6 +1625,9 @@ exports.main = async (event = {}) => {
         items: cleanItems,
         inventoryLocks: appliedLocks,
         subtotal,
+        memberId: member._id || "",
+        memberName: member.name || "",
+        memberCardNo: member.cardNo || "",
         memberTier: member.tier,
         memberDiscountRate: member.discountRate,
         memberDiscount,
@@ -1639,13 +1669,13 @@ exports.main = async (event = {}) => {
     });
     createdOrderId = addResult._id;
 
-    // 在线付成功：堂饮直接「已付款」；自提/邮寄保留履约态
+    // 在线付成功：堂饮付款即闭环（「已完成」），无需人工再操作；自提/邮寄保留履约态
     function fulfillmentStatusAfterPaid(method) {
       if (method === "pickup") {
         return "待自提";
       }
       if (method === "onsite") {
-        return "已付款";
+        return "已完成";
       }
       return "待发货";
     }
@@ -1659,14 +1689,19 @@ exports.main = async (event = {}) => {
         consumeCouponForBalance(appliedCoupon, addResult._id, orderNo)
       ]);
       const paidStatus = fulfillmentStatusAfterPaid(finalDeliveryMethod);
+      const balancePaidPatch = {
+        status: paidStatus,
+        payStatus: "paid",
+        paidAt: db.serverDate(),
+        walletPayment,
+        updatedAt: db.serverDate()
+      };
+      if (finalDeliveryMethod === "onsite") {
+        balancePaidPatch.fulfillmentStatus = "served";
+        balancePaidPatch.completedAt = db.serverDate();
+      }
       await db.collection("orders").doc(addResult._id).update({
-        data: {
-          status: paidStatus,
-          payStatus: "paid",
-          paidAt: db.serverDate(),
-          walletPayment,
-          updatedAt: db.serverDate()
-        }
+        data: balancePaidPatch
       });
       appliedLocks = [];
       appliedCoupon = null;

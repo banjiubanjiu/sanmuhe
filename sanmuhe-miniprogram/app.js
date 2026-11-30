@@ -95,7 +95,8 @@ App({
     servicePhone: "18038768716",
     cloudReady: false,
     cloudEnv: "",
-    tableNo: ""
+    tableNo: "",
+    pendingOrderConfirm: null
   },
 
   onLaunch(options) {
@@ -130,6 +131,20 @@ App({
   },
 
   onShow(options) {
+    // 捕获微信官方确认收货组件（weappOrderConfirm）返回结果，供订单详情页即时同步状态
+    const referrerExtra = (options && options.referrerInfo && options.referrerInfo.extraData)
+      || (options && options.extraData)
+      || null;
+    if (referrerExtra && ["success", "fail", "cancel"].includes(String(referrerExtra.status || ""))) {
+      const reqExtra = referrerExtra.req_extradata || referrerExtra.req_extra_data || {};
+      this.globalData.pendingOrderConfirm = {
+        status: String(referrerExtra.status),
+        transactionId: String(reqExtra.transaction_id || referrerExtra.transaction_id || "").trim(),
+        errormsg: String(referrerExtra.errormsg || "").trim(),
+        at: Date.now()
+      };
+    }
+
     // Hot start from scanning another table QR
     const table = applyTableFromOptions(options);
     if (!table) {

@@ -3,5 +3,5 @@
  * 用于在体验版等 wx.getAccountInfoSync().miniProgram.version 为空的场景兜底上报。
  */
 module.exports = {
-  buildVersion: "1.10.2"
+  buildVersion: "1.10.3"
 };

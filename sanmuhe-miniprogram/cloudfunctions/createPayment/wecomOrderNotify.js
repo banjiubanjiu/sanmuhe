@@ -160,6 +160,15 @@ function itemSummary(items, prefixKind) {
     .slice(0, 360);
 }
 
+const DEFAULT_ADMIN_PANEL_URL = "https://cloudbase-d2gq023qn50e9d82f-1458290161.tcloudbaseapp.com";
+
+function buildQuickShipUrl(orderNo) {
+  const no = cleanText(orderNo, 64);
+  if (!no) return "";
+  const base = String(process.env.ADMIN_PANEL_URL || DEFAULT_ADMIN_PANEL_URL).trim().replace(/\/+$/, "");
+  return `${base}/?quickShip=${encodeURIComponent(no)}`;
+}
+
 function buildWeComOrderPayload(order = {}, mentionedMobiles = []) {
   const event = cleanText(order.event || order.notifyType, 40);
   const isPaid = event === "order_paid" || order.payStatus === "paid";
@@ -208,6 +217,13 @@ function buildWeComOrderPayload(order = {}, mentionedMobiles = []) {
       : "请及时处理订单。");
   } else {
     lines.push(isPaid ? "请安排制作/履约。" : "请及时处理。");
+  }
+
+  if (isPaid && order.deliveryMethod === "shipping") {
+    const quickShipUrl = buildQuickShipUrl(order.orderNo);
+    if (quickShipUrl) {
+      lines.push(`一键录单号：${quickShipUrl}`);
+    }
   }
 
   const text = { content: lines.join("\n").slice(0, 1900) };

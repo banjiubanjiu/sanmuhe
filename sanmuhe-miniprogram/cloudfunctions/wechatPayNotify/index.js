@@ -309,13 +309,13 @@ async function confirmInventory(locks, orderNo) {
   }
 }
 
-/** 在线付成功后的状态：堂饮直接「已付款」；自提/邮寄走履约态 */
+/** 在线付成功后的状态：堂饮付款即闭环（「已完成」）；自提/邮寄走履约态 */
 function getPaidStatus(order) {
   if (order.deliveryMethod === "pickup") {
     return "待自提";
   }
   if (order.deliveryMethod === "onsite") {
-    return "已付款";
+    return "已完成";
   }
   return "待发货";
 }
@@ -1025,6 +1025,7 @@ async function handleTransactionSuccess(transaction) {
   const memberUpdate = await updateMemberAfterPaid(order);
 
   const transactionId = transaction.transaction_id || "";
+  const paidAtValue = transaction.success_time ? new Date(transaction.success_time) : db.serverDate();
   const paidPatch = {
     status: getPaidStatus(order),
     payStatus: "paid",
@@ -1032,10 +1033,14 @@ async function handleTransactionSuccess(transaction) {
     memberTierAfterPaid: memberUpdate.tier,
     transactionId,
     tradeType: transaction.trade_type || "JSAPI",
-    paidAt: transaction.success_time ? new Date(transaction.success_time) : db.serverDate(),
+    paidAt: paidAtValue,
     paymentRaw: transaction,
     updatedAt: db.serverDate()
   };
+  if (order.deliveryMethod === "onsite") {
+    paidPatch.fulfillmentStatus = "served";
+    paidPatch.completedAt = paidAtValue;
+  }
 
   // 自提 / 堂饮：支付成功即上传微信发货信息（logistics_type=4，堂饮按自提）
   // 快递：等后台 markShipped 再传 logistics_type=1
@@ -1128,6 +1133,58 @@ function extractRawBody(event = {}) {
   return "";
 }
 
+async function handleRefundSuccess(refund) {
+  if (!refund || refund.refund_status !== "SUCCESS") {
+    return;
+  }
+  const outTradeNo = String(refund.out_trade_no || "").trim();
+  const refundFen = Number(refund.amount && refund.amount.refund) || 0;
+  const totalFen = Number(refund.amount && refund.amount.total) || 0;
+  if (!outTradeNo || refundFen <= 0) {
+    return;
+  }
+  const isFull = totalFen > 0 ? refundFen >= totalFen : true;
+  const nextPayStatus = isFull ? "refunded" : "partial_refunded";
+  const refundYuan = Math.round(refundFen) / 100;
+  const refundedAt = refund.success_time ? new Date(refund.success_time) : db.serverDate();
+  const basePatch = {
+    payStatus: nextPayStatus,
+    refundStatus: "success",
+    refundId: String(refund.refund_id || ""),
+    outRefundNo: String(refund.out_refund_no || ""),
+    refundAmount: refundYuan,
+    refundedAt,
+    updatedAt: db.serverDate()
+  };
+
+  const order = await findOrder(outTradeNo);
+  if (order && order._id) {
+    await db.collection("orders").doc(order._id).update({
+      data: Object.assign({}, basePatch, {
+        afterSaleStatus: "已退款",
+        afterSaleUpdatedAt: db.serverDate(),
+        afterSaleNote: order.afterSaleNote || "微信退款成功回调自动同步"
+      })
+    });
+    return;
+  }
+
+  const reservation = await findReservation(outTradeNo);
+  if (reservation && reservation._id) {
+    await db.collection("reservations").doc(reservation._id).update({
+      data: Object.assign({}, basePatch, isFull ? { status: "已取消" } : {})
+    });
+    return;
+  }
+
+  const signup = await findEventSignup(outTradeNo);
+  if (signup && signup._id) {
+    await db.collection("event_signups").doc(signup._id).update({
+      data: Object.assign({}, basePatch, isFull ? { status: "已取消" } : {})
+    });
+  }
+}
+
 async function processNotifyPayload(headers, rawBody) {
   if (!verifyNotify(headers, rawBody)) {
     return httpResponse(401, { code: "FAIL", message: "签名错误" });
@@ -1140,8 +1197,14 @@ async function processNotifyPayload(headers, rawBody) {
     return httpResponse(400, { code: "FAIL", message: "回调报文不是合法 JSON" });
   }
 
+  if (notify.event_type === "REFUND.SUCCESS") {
+    const refund = decryptResource(notify.resource);
+    await handleRefundSuccess(refund);
+    return httpResponse(200, { code: "SUCCESS", message: "退款通知处理成功" });
+  }
+
   if (notify.event_type !== "TRANSACTION.SUCCESS") {
-    return httpResponse(200, { code: "SUCCESS", message: "忽略非支付成功通知" });
+    return httpResponse(200, { code: "SUCCESS", message: "忽略非支付/退款成功通知" });
   }
 
   const transaction = decryptResource(notify.resource);

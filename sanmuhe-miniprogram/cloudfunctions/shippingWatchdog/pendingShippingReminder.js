@@ -1,11 +1,25 @@
 const { randomBytes } = require("crypto");
 
 const HOUR = 60 * 60 * 1000;
-const FIRST_REMINDER_DELAY = 48 * HOUR;
+const FIRST_REMINDER_DELAY = 12 * HOUR;
 const REMINDER_INTERVAL = 24 * HOUR;
 const LEASE_DURATION = 2 * 60 * 1000;
 const PAGE_SIZE = 5;
 const CLOSED_AFTER_SALE = ["", "已拒绝", "已关闭"];
+const DEFAULT_ADMIN_PANEL_URL = "https://cloudbase-d2gq023qn50e9d82f-1458290161.tcloudbaseapp.com";
+
+function buildQuickShipUrl(orderNo) {
+  const no = compact(orderNo, 64);
+  if (!no) return "";
+  const base = String(process.env.ADMIN_PANEL_URL || DEFAULT_ADMIN_PANEL_URL).trim().replace(/\/+$/, "");
+  return `${base}/?quickShip=${encodeURIComponent(no)}`;
+}
+
+function maskPhone(phone) {
+  const digits = String(phone || "").replace(/\D/g, "");
+  if (digits.length < 7) return digits;
+  return `${digits.slice(0, 3)}****${digits.slice(-4)}`;
+}
 
 function timeMs(value) {
   if (value == null || value === "") return 0;
@@ -36,9 +50,19 @@ function messageFor(orders, now) {
     const items = Array.isArray(order.items) ? order.items : [];
     const goods = compact(items.map((item) => `${item.name || "商品"}×${item.quantity || item.count || 1}`).join("、"), 24) || "商品待查看";
     const hours = Math.floor((now - timeMs(order.paidAt)) / HOUR);
-    return `单号 ${compact(order.orderNo || order._id, 32)}\n商品 ${goods}；已付款 ${hours} 小时`;
+    const receiver = [compact(order.consignee, 20), maskPhone(order.phone)].filter(Boolean).join(" ");
+    const orderNo = compact(order.orderNo || order._id, 32);
+    const amount = Number.isFinite(Number(order.total)) ? `¥${Number(order.total).toFixed(2)}` : "";
+    const url = buildQuickShipUrl(order.orderNo);
+    const parts = [
+      `单号 ${orderNo}${amount ? `（${amount}）` : ""}`,
+      `商品 ${goods}；已付款 ${hours} 小时`
+    ];
+    if (receiver) parts.push(`收件 ${receiver}`);
+    if (url) parts.push(`一键录单号：${url}`);
+    return parts.join("\n");
   });
-  return `以下快递订单付款已满 48 小时，系统仍为待发货：\n${lines.join("\n\n")}\n\n请到店员后台「订单」处理：未寄出的安排寄件；已经寄出的补录真实快递公司、运单号并点击发货。微信支付订单录入发货信息后才开始结算计时。`;
+  return `以下快递订单付款已满 12 小时，系统仍未录单号：\n${lines.join("\n\n")}\n\n点上方链接即可在手机直接填快递单号并同步微信（微信支付订单录入单号后才开始结算计时）。`;
 }
 
 /** 只提醒漏处理的订单，绝不替店员确认发货或上传虚构物流。 */
