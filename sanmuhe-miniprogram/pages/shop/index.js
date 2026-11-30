@@ -1,4 +1,5 @@
 const { addToCart, getCart, getTotal } = require("../../utils/cart");
+const { resolveCloudImage } = require("../../config/assets");
 const { getCatalog, getCachedCatalog } = require("../../utils/cloudApi");
 const { preloadImages, toThumbnailUrl } = require("../../utils/imagePerformance");
 const { syncTabBar } = require("../../utils/tabbar");
@@ -63,7 +64,7 @@ function normalizeTeaProducts(products) {
 
     return Object.assign({}, item, {
       productType: "tea",
-      thumb: toThumbnailUrl(item.thumb || item.image),
+      thumb: toThumbnailUrl(resolveCloudImage(item.thumb || item.image)),
       sold: item.soldStock || item.sold || 0,
       availableStock,
       hasMultipleSpecs,
@@ -380,7 +381,7 @@ Page({
       name: product.name,
       price: defaultSpec.price,
       color: product.color,
-      image: product.thumb || product.image,
+      image: resolveCloudImage(product.thumb || product.image),
       category: product.category,
       quantity: 1,
       options: {
