@@ -328,8 +328,8 @@ export async function exportWechatCashbookXlsx(report) {
     r.getCell(5).value = item.balanceYuan;
     r.getCell(6).value = item.invoiceStatus || "";
     r.getCell(7).value = item.remark || "微信小程序";
-    r.getCell(8).value = item.grossYuan > 0 ? item.grossYuan : "";
-    r.getCell(9).value = item.feeYuan > 0 ? item.feeYuan : "";
+    r.getCell(8).value = item.grossYuan !== 0 && item.grossYuan != null ? item.grossYuan : "";
+    r.getCell(9).value = item.feeYuan !== 0 && item.feeYuan != null ? item.feeYuan : "";
     r.getCell(10).value = cellNumOrEmpty(item.teaCostYuan);
     r.getCell(11).value = cellNumOrEmpty(item.boxCostYuan);
     r.getCell(12).value = item.productSummary || "";

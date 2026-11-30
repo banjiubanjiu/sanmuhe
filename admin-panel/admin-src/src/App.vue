@@ -1253,8 +1253,10 @@ function setReservationStatusFilter(status) {
 
 const dashboardInsight = computed(() => {
   const summary = state.dashboard?.summary || {};
-  const revenue = Number(summary.monthRevenue || summary.totalRevenue || 0);
-  const orderCount = Number(summary.activeOrders || summary.todayOrders || 0);
+  const revenue = Number(summary.todayRevenue ?? summary.todayOrderAmount ?? 0);
+  const orderCount = Number(summary.todayOrders || 0);
+  const paidOrderCount = Number(summary.todayPaidOrders || 0);
+  const orderRevenue = Number(summary.todayOrderAmount || 0);
   const reservationCount = Number(summary.todayReservations || 0);
   const signupCount = Number(summary.todaySignups || 0);
   const totalCount = orderCount + reservationCount + signupCount;
@@ -1272,7 +1274,7 @@ const dashboardInsight = computed(() => {
   return {
     revenue,
     orderCount,
-    averagePrice: orderCount ? Math.round(revenue / orderCount) : 0,
+    averagePrice: paidOrderCount ? Math.round(orderRevenue / paidOrderCount) : 0,
     totalCount,
     segments
   };
@@ -2647,9 +2649,9 @@ function buildDashboardSummaryCards(summary = {}) {
   return [
     { label: "今日预约（茶室）", value: summary.todayReservations || 0, meta: "茶室", tone: "green", icon: CalendarCheck, delta: "今日已记录" },
     { label: "今日活动报名", value: summary.todaySignups || 0, meta: "活动", tone: "moss", icon: TicketPercent, delta: "今日新增" },
-    { label: "今日订单金额", value: summary.todayOrderAmount || 0, meta: "订单", tone: "gold", icon: BadgeDollarSign, delta: "已支付订单" },
-    { label: "今日新增用户", value: summary.newCustomers || 0, meta: "用户", tone: "ink", icon: UserPlus, delta: "今日活跃" },
-    { label: "本月营业额", value: summary.monthRevenue || summary.totalRevenue || 0, meta: "经营", tone: "sand", icon: CircleDollarSign, delta: "本月累计" }
+    { label: "今日订单金额", value: Number(summary.todayOrderAmount || 0), meta: "订单", tone: "gold", icon: BadgeDollarSign, delta: "今日已付净额" },
+    { label: "今日新增用户", value: summary.newCustomers || 0, meta: "用户", tone: "ink", icon: UserPlus, delta: "今日首次到访" },
+    { label: "本月营业额", value: Number(summary.monthRevenue || 0), meta: "经营", tone: "sand", icon: CircleDollarSign, delta: "本月实付净额" }
   ];
 }
 
@@ -3795,9 +3797,13 @@ const financeOverrideModal = reactive({
   open: false,
   saving: false,
   kind: "cashbook",
+  sourceType: "",
   key: "",
   title: "",
   hint: "",
+  autoIncomeHint: "",
+  autoExpenseHint: "",
+  autoFeeHint: "",
   settlementDate: "",
   settlementMonth: "",
   summary: "",
@@ -3848,6 +3854,89 @@ const filteredFinanceMembers = computed(() => {
       });
       return { member, rowSpan, subIndices: Array.from({ length: rowSpan }, (_, i) => i) };
     });
+});
+
+/** 筛选关键词生效时同步重算合计、KPI 与导出数据，保证“所见即所算、所见即所导” */
+const displayedMemberFinanceReport = computed(() => {
+  const report = financeState.memberReport;
+  if (!report) return null;
+  const kw = String(financeState.memberKeyword || "").trim();
+  if (!kw) return report;
+
+  const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+  const months = report.months || [];
+  const members = filteredFinanceMembers.value.map((entry) => entry.member);
+  const monthTotals = {};
+  months.forEach((m) => {
+    monthTotals[m] = {
+      month: m,
+      rechargePrincipal: 0,
+      actualCredit: 0,
+      consumptionTotal: 0,
+      teaCostTotal: 0,
+      boxCostTotal: 0,
+      endBalanceTotal: 0,
+      endPrincipalTotal: 0,
+      endBonusTotal: 0,
+      missingCostCount: 0,
+      reconciliationDiffCount: 0,
+      reconciliationDiffTotal: 0
+    };
+  });
+
+  members.forEach((member) => {
+    months.forEach((m) => {
+      const md = member.months && member.months[m];
+      if (!md) return;
+      (md.recharges || []).forEach((rc) => {
+        monthTotals[m].rechargePrincipal = round2(monthTotals[m].rechargePrincipal + (Number(rc.rechargePrincipal) || 0));
+        monthTotals[m].actualCredit = round2(monthTotals[m].actualCredit + (Number(rc.actualCredit) || 0));
+      });
+      (md.consumptions || []).forEach((cs) => {
+        monthTotals[m].consumptionTotal = round2(monthTotals[m].consumptionTotal + (Number(cs.amount) || 0));
+        if (cs.teaCostYuan !== null && cs.teaCostYuan !== undefined) {
+          monthTotals[m].teaCostTotal = round2(monthTotals[m].teaCostTotal + (Number(cs.teaCostYuan) || 0));
+        }
+        if (cs.boxCostYuan !== null && cs.boxCostYuan !== undefined) {
+          monthTotals[m].boxCostTotal = round2(monthTotals[m].boxCostTotal + (Number(cs.boxCostYuan) || 0));
+        }
+        if (cs.costSource === "missing") monthTotals[m].missingCostCount += 1;
+      });
+      if (md.endBalance) {
+        monthTotals[m].endBalanceTotal = round2(monthTotals[m].endBalanceTotal + (Number(md.endBalance.balance) || 0));
+        monthTotals[m].endPrincipalTotal = round2(monthTotals[m].endPrincipalTotal + (Number(md.endBalance.principalBalance) || 0));
+        monthTotals[m].endBonusTotal = round2(monthTotals[m].endBonusTotal + (Number(md.endBalance.bonusBalance) || 0));
+      }
+      if (Math.abs(Number(md.reconciliationDiff) || 0) >= 0.01) {
+        monthTotals[m].reconciliationDiffCount += 1;
+        monthTotals[m].reconciliationDiffTotal = round2(
+          monthTotals[m].reconciliationDiffTotal + Math.abs(Number(md.reconciliationDiff) || 0)
+        );
+      }
+    });
+  });
+
+  const lastMonth = months[months.length - 1];
+  const lastTotals = monthTotals[lastMonth] || {};
+  return {
+    ...report,
+    members,
+    monthTotals,
+    summary: {
+      memberCount: members.length,
+      totalRechargePrincipal: round2(months.reduce((s, m) => s + monthTotals[m].rechargePrincipal, 0)),
+      totalActualCredit: round2(months.reduce((s, m) => s + monthTotals[m].actualCredit, 0)),
+      totalConsumption: round2(months.reduce((s, m) => s + monthTotals[m].consumptionTotal, 0)),
+      totalTeaCost: round2(months.reduce((s, m) => s + monthTotals[m].teaCostTotal, 0)),
+      totalBoxCost: round2(months.reduce((s, m) => s + monthTotals[m].boxCostTotal, 0)),
+      endingBalance: round2(lastTotals.endBalanceTotal || 0),
+      endingPrincipalBalance: round2(lastTotals.endPrincipalTotal || 0),
+      endingBonusBalance: round2(lastTotals.endBonusTotal || 0),
+      missingCostCount: months.reduce((s, m) => s + monthTotals[m].missingCostCount, 0),
+      reconciliationDiffCount: months.reduce((s, m) => s + monthTotals[m].reconciliationDiffCount, 0),
+      reconciliationDiffTotal: round2(months.reduce((s, m) => s + monthTotals[m].reconciliationDiffTotal, 0))
+    }
+  };
 });
 
 async function loadMemberFinanceReport() {
@@ -3905,24 +3994,30 @@ async function applyMemberFinancePreset(preset) {
 
 function openFinanceOverrideModal(kind, item, extra = {}) {
   if (!item || !item.overrideKey) return;
+  const ov = item.rawOverride && typeof item.rawOverride === "object" ? item.rawOverride : null;
+  const numStr = (val) => (val !== undefined && val !== null && val !== "" ? String(val) : "");
   Object.assign(financeOverrideModal, {
     open: true,
     saving: false,
     kind,
+    sourceType: item.sourceType || "",
     key: item.overrideKey,
     title: extra.title || "财务数据补录 / 校准",
     hint: extra.hint || "",
-    settlementDate: item.settlementDate || "",
-    settlementMonth: item.settlementMonth || "",
-    summary: item.summary || "",
-    incomeYuan: item.incomeYuan !== undefined && item.incomeYuan !== null ? String(item.incomeYuan) : "",
-    expenseYuan: item.expenseYuan !== undefined && item.expenseYuan !== null ? String(item.expenseYuan) : "",
-    feeYuan: item.feeYuan !== undefined && item.feeYuan !== null ? String(item.feeYuan) : "",
-    teaCostYuan: item.teaCostYuan !== undefined && item.teaCostYuan !== null ? String(item.teaCostYuan) : "",
-    boxCostYuan: item.boxCostYuan !== undefined && item.boxCostYuan !== null ? String(item.boxCostYuan) : "",
-    invoiceStatus: item.invoiceStatus || "",
-    remark: item.remark || "",
-    productSummary: item.productSummary || ""
+    autoIncomeHint: item.incomeYuan !== undefined && item.incomeYuan !== null ? `留空自动算（当前 ¥${money(item.incomeYuan)}）` : "留空自动算",
+    autoExpenseHint: item.expenseYuan !== undefined && item.expenseYuan !== null ? `留空自动算（当前 ¥${money(item.expenseYuan)}）` : "留空自动算",
+    autoFeeHint: item.feeYuan !== undefined && item.feeYuan !== null ? `留空按费率算（当前 ¥${money(item.feeYuan)}）` : "留空按费率算",
+    settlementDate: ov ? (ov.settlementDate || "") : (kind === "member_recharge" ? (item.settlementDate || "") : ""),
+    settlementMonth: ov ? (ov.settlementMonth || "") : (item.settlementMonth || ""),
+    summary: ov ? (ov.summary || "") : "",
+    incomeYuan: ov ? numStr(ov.incomeYuan) : "",
+    expenseYuan: ov ? numStr(ov.expenseYuan) : "",
+    feeYuan: ov ? numStr(ov.feeYuan) : "",
+    teaCostYuan: ov ? numStr(ov.teaCostYuan) : numStr(item.teaCostYuan),
+    boxCostYuan: ov ? numStr(ov.boxCostYuan) : numStr(item.boxCostYuan),
+    invoiceStatus: ov ? (ov.invoiceStatus || "") : (item.invoiceStatus || ""),
+    remark: ov ? (ov.remark || "") : "",
+    productSummary: ov ? (ov.productSummary || "") : (item.productSummary || "")
   });
 }
 
@@ -3934,22 +4029,33 @@ async function saveFinanceOverrideForm() {
   if (!financeOverrideModal.key) return;
   financeOverrideModal.saving = true;
   try {
+    // 按弹窗类型只提交当前表单负责的字段，避免跨表覆盖已保存的其他校准值
+    const payload = { key: financeOverrideModal.key };
+    if (financeOverrideModal.kind === "member_recharge") {
+      payload.settlementMonth = financeOverrideModal.settlementMonth;
+      payload.settlementDate = financeOverrideModal.settlementDate;
+    } else if (financeOverrideModal.kind === "member_consumption") {
+      payload.productSummary = financeOverrideModal.productSummary;
+      payload.teaCostYuan = financeOverrideModal.teaCostYuan === "" ? null : Number(financeOverrideModal.teaCostYuan);
+      payload.boxCostYuan = financeOverrideModal.boxCostYuan === "" ? null : Number(financeOverrideModal.boxCostYuan);
+    } else {
+      payload.settlementDate = financeOverrideModal.settlementDate;
+      payload.summary = financeOverrideModal.summary;
+      if (financeOverrideModal.sourceType === "refund") {
+        payload.expenseYuan = financeOverrideModal.expenseYuan === "" ? null : Number(financeOverrideModal.expenseYuan);
+      } else {
+        payload.incomeYuan = financeOverrideModal.incomeYuan === "" ? null : Number(financeOverrideModal.incomeYuan);
+      }
+      payload.feeYuan = financeOverrideModal.feeYuan === "" ? null : Number(financeOverrideModal.feeYuan);
+      payload.teaCostYuan = financeOverrideModal.teaCostYuan === "" ? null : Number(financeOverrideModal.teaCostYuan);
+      payload.boxCostYuan = financeOverrideModal.boxCostYuan === "" ? null : Number(financeOverrideModal.boxCostYuan);
+      payload.invoiceStatus = financeOverrideModal.invoiceStatus;
+      payload.remark = financeOverrideModal.remark;
+      payload.productSummary = financeOverrideModal.productSummary;
+    }
     await callFunction("manageOperations", {
       action: "saveFinanceOverride",
-      data: {
-        key: financeOverrideModal.key,
-        settlementDate: financeOverrideModal.settlementDate,
-        settlementMonth: financeOverrideModal.settlementMonth,
-        summary: financeOverrideModal.summary,
-        incomeYuan: financeOverrideModal.incomeYuan === "" ? null : Number(financeOverrideModal.incomeYuan),
-        expenseYuan: financeOverrideModal.expenseYuan === "" ? null : Number(financeOverrideModal.expenseYuan),
-        feeYuan: financeOverrideModal.feeYuan === "" ? null : Number(financeOverrideModal.feeYuan),
-        teaCostYuan: financeOverrideModal.teaCostYuan === "" ? null : Number(financeOverrideModal.teaCostYuan),
-        boxCostYuan: financeOverrideModal.boxCostYuan === "" ? null : Number(financeOverrideModal.boxCostYuan),
-        invoiceStatus: financeOverrideModal.invoiceStatus,
-        remark: financeOverrideModal.remark,
-        productSummary: financeOverrideModal.productSummary
-      }
+      data: payload
     });
     financeOverrideModal.open = false;
     showToast("财务校准已保存");
@@ -3970,8 +4076,8 @@ async function exportCurrentFinanceXlsx() {
       showToast("已导出微信小程序出纳日记账 (.xlsx)");
     } else {
       if (!financeState.memberReport) await loadMemberFinanceReport();
-      await exportMemberFinanceXlsx(financeState.memberReport);
-      showToast("已导出会员信息表 (.xlsx)");
+      await exportMemberFinanceXlsx(displayedMemberFinanceReport.value || financeState.memberReport);
+      showToast(financeState.memberKeyword.trim() ? "已导出当前筛选会员信息表 (.xlsx)" : "已导出会员信息表 (.xlsx)");
     }
   } catch (error) {
     showToast(error.message || "导出 Excel 失败");
@@ -8418,33 +8524,42 @@ onBeforeUnmount(() => {
 
           <!-- ====== 页签 1：会员信息表 ====== -->
           <template v-if="financeState.subTab === 'members'">
-            <div v-if="financeState.memberReport" class="finance-kpi-grid">
+            <div v-if="displayedMemberFinanceReport" class="finance-kpi-grid">
               <article class="panel-card finance-kpi">
                 <span>区间充值本金</span>
-                <strong>¥{{ money(financeState.memberReport.summary.totalRechargePrincipal) }}</strong>
-                <small>实际新增额度 ¥{{ money(financeState.memberReport.summary.totalActualCredit) }}</small>
+                <strong>¥{{ money(displayedMemberFinanceReport.summary.totalRechargePrincipal) }}</strong>
+                <small>实际新增额度 ¥{{ money(displayedMemberFinanceReport.summary.totalActualCredit) }}</small>
               </article>
               <article class="panel-card finance-kpi">
                 <span>区间会员消费</span>
-                <strong>¥{{ money(financeState.memberReport.summary.totalConsumption) }}</strong>
-                <small>覆盖 {{ financeState.memberReport.summary.memberCount }} 位会员</small>
+                <strong>¥{{ money(displayedMemberFinanceReport.summary.totalConsumption) }}</strong>
+                <small>
+                  覆盖 {{ displayedMemberFinanceReport.summary.memberCount }} 位会员
+                  <template v-if="financeState.memberKeyword.trim()">（已按关键词筛选）</template>
+                </small>
               </article>
               <article class="panel-card finance-kpi">
                 <span>区间茶叶 / 礼盒成本</span>
-                <strong>¥{{ money(financeState.memberReport.summary.totalTeaCost) }} / ¥{{ money(financeState.memberReport.summary.totalBoxCost) }}</strong>
-                <small v-if="financeState.memberReport.summary.missingCostCount > 0" class="finance-warn-text">尚有 {{ financeState.memberReport.summary.missingCostCount }} 笔待补成本（点格子可补录）</small>
+                <strong>¥{{ money(displayedMemberFinanceReport.summary.totalTeaCost) }} / ¥{{ money(displayedMemberFinanceReport.summary.totalBoxCost) }}</strong>
+                <small v-if="displayedMemberFinanceReport.summary.missingCostCount > 0" class="finance-warn-text">尚有 {{ displayedMemberFinanceReport.summary.missingCostCount }} 笔待补成本（点格子可补录）</small>
                 <small v-else>所有消费记录均已带成本</small>
               </article>
               <article class="panel-card finance-kpi">
                 <span>期末总储值余额</span>
-                <strong>¥{{ money(financeState.memberReport.summary.endingBalance) }}</strong>
-                <small>本金 ¥{{ money(financeState.memberReport.summary.endingPrincipalBalance) }} · 赠送 ¥{{ money(financeState.memberReport.summary.endingBonusBalance) }}</small>
+                <strong>¥{{ money(displayedMemberFinanceReport.summary.endingBalance) }}</strong>
+                <small>本金 ¥{{ money(displayedMemberFinanceReport.summary.endingPrincipalBalance) }} · 赠送 ¥{{ money(displayedMemberFinanceReport.summary.endingBonusBalance) }}</small>
               </article>
             </div>
 
             <article class="panel-card finance-table-card">
               <div class="finance-table-note">
                 <span>提示：到账月份按微信结算规则（充值 T+2）自动推算；点击任意「到账月份」或「成本」即可手动校准/补录，导出 Excel 自动保留合并表头。</span>
+                <span v-if="displayedMemberFinanceReport && displayedMemberFinanceReport.summary.reconciliationDiffCount > 0" class="finance-warn-text">
+                  · 注意：有 {{ displayedMemberFinanceReport.summary.reconciliationDiffCount }} 项月末余额与期初+增额-消费存在勾稽差额（累计 ¥{{ money(displayedMemberFinanceReport.summary.reconciliationDiffTotal) }}），请核对对应流水。
+                </span>
+                <span v-if="financeState.memberReport && financeState.memberReport.dataScope && financeState.memberReport.dataScope.truncated" class="finance-warn-text">
+                  · 数据量已达单次读取上限（{{ financeState.memberReport.dataScope.maxRows }} 条，集合：{{ (financeState.memberReport.dataScope.truncatedCollections || []).join('、') }}），历史余额可能不完整。
+                </span>
               </div>
               <div v-if="financeState.memberReport && filteredFinanceMembers.length" class="finance-table-scroll">
                 <table class="finance-sheet finance-member-sheet">
@@ -8493,12 +8608,13 @@ onBeforeUnmount(() => {
                                 :class="['cell-center', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']"
                               >
                                 <button
-                                  v-if="entry.member.months[m].recharges[subIdx]"
+                                  v-if="entry.member.months[m].recharges[subIdx] && !entry.member.months[m].recharges[subIdx].isAdjustment"
                                   type="button"
                                   class="finance-cell-btn"
                                   :title="'点击校准到账月份（系统推算：' + entry.member.months[m].recharges[subIdx].estimatedMonth + '）'"
                                   @click="openFinanceOverrideModal('member_recharge', entry.member.months[m].recharges[subIdx], { title: `${entry.member.name} · 校准到账月份`, hint: `充值日期 ${entry.member.months[m].recharges[subIdx].rechargeDate}，系统按 T+2 推算为 ${entry.member.months[m].recharges[subIdx].estimatedMonth}` })"
                                 >{{ entry.member.months[m].recharges[subIdx].settlementMonth }}</button>
+                                <span v-else-if="entry.member.months[m].recharges[subIdx]">{{ entry.member.months[m].recharges[subIdx].settlementMonth }}</span>
                               </td>
                               <td
                                 :rowspan="(entry.member.months[m].recharges || []).length <= 1 ? entry.rowSpan : 1"
@@ -8553,19 +8669,19 @@ onBeforeUnmount(() => {
                   </tbody>
                   <tfoot>
                     <tr class="finance-total-row">
-                      <td colspan="2" class="sticky-col-1 cell-center">合计</td>
-                      <template v-for="(m, mIdx) in financeState.memberReport.months" :key="`mt-${m}`">
+                      <td colspan="2" class="sticky-col-1 cell-center">{{ financeState.memberKeyword.trim() ? '筛选合计' : '合计' }}</td>
+                      <template v-for="(m, mIdx) in displayedMemberFinanceReport.months" :key="`mt-${m}`">
                         <td :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'"></td>
                         <td :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'"></td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).rechargePrincipal) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).actualCredit) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).consumptionTotal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).rechargePrincipal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).actualCredit) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).consumptionTotal) }}</td>
                         <td :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'"></td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).teaCostTotal) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).boxCostTotal) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).endBalanceTotal) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).endPrincipalTotal) }}</td>
-                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).endBonusTotal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).teaCostTotal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).boxCostTotal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).endBalanceTotal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).endPrincipalTotal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((displayedMemberFinanceReport.monthTotals[m] || {}).endBonusTotal) }}</td>
                       </template>
                     </tr>
                   </tfoot>
@@ -8603,7 +8719,10 @@ onBeforeUnmount(() => {
 
             <article class="panel-card finance-table-card">
               <div class="finance-table-note">
-                <span>口径说明：仅包含微信小程序真实资金流（会员充值、微信直付商品/堂饮/预约、微信退款）；会员余额消费已在充值到账时计入现金，此处不重复计收。</span>
+                <span>口径说明：仅包含微信小程序真实资金流（会员充值、微信直付商品/堂饮/预约/活动、微信退款）；会员余额消费已在充值到账时计入现金，此处不重复计收。</span>
+                <span v-if="financeState.cashbookReport && financeState.cashbookReport.dataScope && financeState.cashbookReport.dataScope.truncated" class="finance-warn-text">
+                  · 数据量已达单次读取上限（{{ financeState.cashbookReport.dataScope.maxRows }} 条，集合：{{ (financeState.cashbookReport.dataScope.truncatedCollections || []).join('、') }}），部分历史流水可能未完整加载。
+                </span>
               </div>
               <div v-if="financeState.cashbookReport" class="finance-table-scroll">
                 <table class="finance-sheet finance-cashbook-sheet">
@@ -8652,7 +8771,7 @@ onBeforeUnmount(() => {
                       <td class="cell-center">{{ row.invoiceStatus }}</td>
                       <td class="cell-center">{{ row.remark }}</td>
                       <td class="cell-num">{{ row.grossYuan > 0 ? money(row.grossYuan) : '' }}</td>
-                      <td class="cell-num">{{ row.feeYuan > 0 ? money(row.feeYuan) : '' }}</td>
+                      <td class="cell-num">{{ row.feeYuan !== 0 && row.feeYuan != null ? money(row.feeYuan) : '' }}</td>
                       <td class="cell-num">
                         <span v-if="row.teaCostYuan !== null">{{ financeNumText(row.teaCostYuan) }}</span>
                         <span v-else-if="row.costSource === 'missing'" class="finance-warn-text">待补</span>
@@ -9288,13 +9407,17 @@ onBeforeUnmount(() => {
               </label>
             </div>
             <div class="dialog-cost-row">
-              <label>
-                <span>实际收入（元，留空自动算）</span>
-                <input v-model="financeOverrideModal.incomeYuan" type="number" min="0" step="0.01">
+              <label v-if="financeOverrideModal.sourceType === 'refund'">
+                <span>实际退款支出（元）</span>
+                <input v-model="financeOverrideModal.expenseYuan" type="number" min="0" step="0.01" :placeholder="financeOverrideModal.autoExpenseHint">
+              </label>
+              <label v-else>
+                <span>实际收入（元）</span>
+                <input v-model="financeOverrideModal.incomeYuan" type="number" min="0" step="0.01" :placeholder="financeOverrideModal.autoIncomeHint">
               </label>
               <label>
-                <span>手续费（元，留空按费率算）</span>
-                <input v-model="financeOverrideModal.feeYuan" type="number" min="0" step="0.01">
+                <span>手续费（元，退款退费可填负数）</span>
+                <input v-model="financeOverrideModal.feeYuan" type="number" step="0.01" :placeholder="financeOverrideModal.autoFeeHint">
               </label>
             </div>
             <div class="dialog-cost-row">

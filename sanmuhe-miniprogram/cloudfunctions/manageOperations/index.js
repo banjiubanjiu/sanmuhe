@@ -24,7 +24,9 @@ cloud.init({
 const db = cloud.database();
 const _ = db.command;
 const DASHBOARD_READ_LIMIT = 1000;
-const ANALYTICS_READ_LIMIT = 1000;
+const ANALYTICS_READ_LIMIT = 3000;
+const FINANCE_READ_LIMIT = 5000;
+const BJT_OFFSET_MS = 8 * 60 * 60 * 1000;
 const ORDER_ALERT_READ_LIMIT = 50;
 
 function cleanText(value, maxLength) {
@@ -145,14 +147,16 @@ function toDate(value) {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+/** 统一按北京时间（UTC+8）输出 YYYY-MM-DD，避免 CloudBase UTC 容器在 00:00-07:59 统计错位一天 */
 function dateKey(value) {
   const date = toDate(value);
   if (!date) {
     return "";
   }
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
+  const shifted = new Date(date.getTime() + BJT_OFFSET_MS);
+  const year = shifted.getUTCFullYear();
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(shifted.getUTCDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
 }
 
@@ -160,12 +164,66 @@ function todayKey() {
   return dateKey(new Date());
 }
 
+const PAID_RECORD_STATUSES = new Set(["paid", "partial_refunded", "refunded", "refunding", "paid_retained"]);
+
 function isActiveOrder(order) {
   return order && order.status !== "已取消" && order.payStatus !== "cancelled" && order.payStatus !== "expired";
 }
 
 function isRevenueOrder(order) {
-  return isActiveOrder(order) && (order.payStatus === "paid" || ["已付款", "制作中", "待发货", "待自提", "已发货", "已完成"].includes(order.status));
+  if (!order) return false;
+  const ps = String(order.payStatus || "").toLowerCase();
+  if (PAID_RECORD_STATUSES.has(ps) || Boolean(order.transactionId)) return true;
+  return isActiveOrder(order) && ["已付款", "制作中", "待发货", "待自提", "已发货", "已完成"].includes(order.status);
+}
+
+function recordRefundYuan(record = {}, totalYuan = 0) {
+  const explicit = Math.max(
+    number(record.refundAmount),
+    number(record.refundAmountYuan),
+    number(record.cancelRefundAmount),
+    number(record.refundedAmount),
+    number(record.refundAmountFen) / 100
+  );
+  if (explicit > 0) {
+    return Math.min(totalYuan, explicit);
+  }
+  const ps = String(record.payStatus || "").toLowerCase();
+  const rs = String(record.refundStatus || "").toLowerCase();
+  const st = String(record.status || "");
+  if (ps === "refunded" || rs === "success" || st.includes("已退款")) {
+    return totalYuan;
+  }
+  return 0;
+}
+
+function orderNetRevenueYuan(order = {}) {
+  if (!isRevenueOrder(order)) return 0;
+  const gross = number(order.total);
+  return Math.round(Math.max(0, gross - recordRefundYuan(order, gross)) * 100) / 100;
+}
+
+function reservationNetRevenueYuan(res = {}) {
+  if (!res) return 0;
+  const gross = number(res.total != null ? res.total : res.price);
+  if (gross <= 0) return 0;
+  const ps = String(res.payStatus || "").toLowerCase();
+  const paid = Boolean(res.transactionId) || PAID_RECORD_STATUSES.has(ps) || ["已确认", "已完成", "未到店", "已退款"].includes(res.status);
+  if (!paid) return 0;
+  return Math.round(Math.max(0, gross - recordRefundYuan(res, gross)) * 100) / 100;
+}
+
+function signupNetRevenueYuan(signup = {}) {
+  if (!signup) return 0;
+  const gross = number(signup.total != null ? signup.total : signup.price);
+  if (gross <= 0) return 0;
+  const ps = String(signup.payStatus || "").toLowerCase();
+  if (!Boolean(signup.transactionId) && !PAID_RECORD_STATUSES.has(ps)) return 0;
+  return Math.round(Math.max(0, gross - recordRefundYuan(signup, gross)) * 100) / 100;
+}
+
+function recordRevenueDate(record = {}) {
+  return record.paidAt || record.payAt || record.paymentAt || record.createdAt;
 }
 
 function number(value) {
@@ -589,18 +647,48 @@ async function readCollection(collection, options = {}) {
   return result.data || [];
 }
 
-async function readAllCollection(collection, maxRows = 5000) {
+async function readAllCollectionWithMeta(collection, options = {}) {
   await ensureCollection(collection);
+  const maxRows = Math.max(1, Number(options.maxRows) || FINANCE_READ_LIMIT);
   const batchSize = 500;
   const rows = [];
   let skip = 0;
+  let truncated = false;
   while (rows.length < maxRows) {
-    const res = await db.collection(collection).skip(skip).limit(batchSize).get();
+    let query = db.collection(collection);
+    if (options.where) {
+      query = query.where(options.where);
+    }
+    if (options.orderBy) {
+      query = query.orderBy(options.orderBy, options.order || "desc");
+    }
+    if (options.field) {
+      query = query.field(options.field);
+    }
+    const remaining = maxRows - rows.length;
+    const fetchSize = Math.min(batchSize, remaining);
+    const res = await query.skip(skip).limit(fetchSize).get();
     const chunk = (res && res.data) || [];
     rows.push(...chunk);
-    if (chunk.length < batchSize) break;
+    if (chunk.length < fetchSize) break;
     skip += chunk.length;
+    if (rows.length >= maxRows) {
+      // 探测是否还有下一页，避免恰好等于 maxRows 时误报或漏报截断
+      let probe = db.collection(collection);
+      if (options.where) probe = probe.where(options.where);
+      if (options.orderBy) probe = probe.orderBy(options.orderBy, options.order || "desc");
+      const nextRes = await probe.skip(skip).limit(1).get();
+      if (nextRes && nextRes.data && nextRes.data.length > 0) {
+        truncated = true;
+      }
+      break;
+    }
   }
+  return { rows, truncated, limit: maxRows };
+}
+
+async function readAllCollection(collection, maxRows = FINANCE_READ_LIMIT) {
+  const { rows } = await readAllCollectionWithMeta(collection, { maxRows });
   return rows;
 }
 
@@ -2418,26 +2506,65 @@ async function getSummary() {
   });
 }
 
-function summarizeOrders(orders) {
+function summarizeOrders(orders, reservations = [], signups = []) {
   const today = todayKey();
   const month = today.slice(0, 7);
+  const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
   const activeOrders = orders.filter(isActiveOrder);
   const revenueOrders = orders.filter(isRevenueOrder);
+
+  const todayPaidOrders = revenueOrders.filter((order) => dateKey(recordRevenueDate(order)) === today);
+  const monthPaidOrders = revenueOrders.filter((order) => dateKey(recordRevenueDate(order)).slice(0, 7) === month);
+
+  const todayOrderAmount = round2(todayPaidOrders.reduce((sum, order) => sum + orderNetRevenueYuan(order), 0));
+  const monthOrderRevenue = round2(monthPaidOrders.reduce((sum, order) => sum + orderNetRevenueYuan(order), 0));
+  const totalOrderRevenue = round2(revenueOrders.reduce((sum, order) => sum + orderNetRevenueYuan(order), 0));
+
+  const todayReservationRevenue = round2(
+    reservations
+      .filter((item) => dateKey(recordRevenueDate(item)) === today)
+      .reduce((sum, item) => sum + reservationNetRevenueYuan(item), 0)
+  );
+  const monthReservationRevenue = round2(
+    reservations
+      .filter((item) => dateKey(recordRevenueDate(item)).slice(0, 7) === month)
+      .reduce((sum, item) => sum + reservationNetRevenueYuan(item), 0)
+  );
+  const totalReservationRevenue = round2(
+    reservations.reduce((sum, item) => sum + reservationNetRevenueYuan(item), 0)
+  );
+
+  const todaySignupRevenue = round2(
+    signups
+      .filter((item) => dateKey(recordRevenueDate(item)) === today)
+      .reduce((sum, item) => sum + signupNetRevenueYuan(item), 0)
+  );
+  const monthSignupRevenue = round2(
+    signups
+      .filter((item) => dateKey(recordRevenueDate(item)).slice(0, 7) === month)
+      .reduce((sum, item) => sum + signupNetRevenueYuan(item), 0)
+  );
+  const totalSignupRevenue = round2(
+    signups.reduce((sum, item) => sum + signupNetRevenueYuan(item), 0)
+  );
+
   return {
-    todayOrders: orders.filter((order) => dateKey(order.createdAt) === today).length,
+    todayOrders: orders.filter((order) => dateKey(order.createdAt) === today && order.status !== "已取消").length,
+    todayPaidOrders: todayPaidOrders.length,
+    monthPaidOrders: monthPaidOrders.length,
     pendingPay: orders.filter((order) => order.status === "待支付").length,
     pendingConfirm: orders.filter((order) => order.status === "待确认").length,
     toShip: orders.filter((order) => order.status === "待发货").length,
     toPickup: orders.filter((order) => order.status === "待自提").length,
     afterSale: orders.filter((order) => /退款|售后|异常/.test(String(order.status || ""))).length,
     activeOrders: activeOrders.length,
-    todayOrderAmount: revenueOrders
-      .filter((order) => dateKey(order.createdAt) === today)
-      .reduce((sum, order) => sum + number(order.total), 0),
-    monthRevenue: revenueOrders
-      .filter((order) => dateKey(order.createdAt).slice(0, 7) === month)
-      .reduce((sum, order) => sum + number(order.total), 0),
-    totalRevenue: revenueOrders.reduce((sum, order) => sum + number(order.total), 0)
+    todayOrderAmount,
+    todayRevenue: round2(todayOrderAmount + todayReservationRevenue + todaySignupRevenue),
+    monthOrderRevenue,
+    monthReservationRevenue,
+    monthSignupRevenue,
+    monthRevenue: round2(monthOrderRevenue + monthReservationRevenue + monthSignupRevenue),
+    totalRevenue: round2(totalOrderRevenue + totalReservationRevenue + totalSignupRevenue)
   };
 }
 
@@ -2476,6 +2603,7 @@ function summarizeCustomers(orders, reservations, signups) {
         reservations: 0,
         signups: 0,
         spend: 0,
+        firstSeenAt: record.createdAt || activityTime(record) || null,
         lastSeenAt: record.createdAt || null,
         tags: [],
         recentActivity: []
@@ -2487,6 +2615,11 @@ function summarizeCustomers(orders, reservations, signups) {
     }
     if (!customer.phone && (record.phone || record.mobile)) {
       customer.phone = record.phone || record.mobile;
+    }
+    const first = toDate(customer.firstSeenAt);
+    const created = toDate(record.createdAt || activityTime(record));
+    if (created && (!first || created < first)) {
+      customer.firstSeenAt = record.createdAt || activityTime(record);
     }
     const last = toDate(customer.lastSeenAt);
     const next = toDate(activityTime(record));
@@ -2500,7 +2633,7 @@ function summarizeCustomers(orders, reservations, signups) {
     const customer = ensureCustomer(order);
     customer.orders += 1;
     if (isRevenueOrder(order)) {
-      customer.spend += number(order.total);
+      customer.spend = Math.round((customer.spend + orderNetRevenueYuan(order)) * 100) / 100;
     }
     pushActivity(customer, {
       type: "order",
@@ -2515,6 +2648,10 @@ function summarizeCustomers(orders, reservations, signups) {
   reservations.forEach((reservation) => {
     const customer = ensureCustomer(reservation);
     customer.reservations += 1;
+    const resSpend = reservationNetRevenueYuan(reservation);
+    if (resSpend > 0) {
+      customer.spend = Math.round((customer.spend + resSpend) * 100) / 100;
+    }
     pushActivity(customer, {
       type: "reservation",
       title: reservation.roomName || reservation.room || "茶室预约",
@@ -2527,6 +2664,10 @@ function summarizeCustomers(orders, reservations, signups) {
   signups.forEach((signup) => {
     const customer = ensureCustomer(signup);
     customer.signups += 1;
+    const signupSpend = signupNetRevenueYuan(signup);
+    if (signupSpend > 0) {
+      customer.spend = Math.round((customer.spend + signupSpend) * 100) / 100;
+    }
     pushActivity(customer, {
       type: "signup",
       title: signup.eventTitle || signup.title || "活动报名",
@@ -2586,6 +2727,7 @@ async function getDashboard() {
     // 字段裁剪：首页只需要汇总/近况字段，避免整条订单（含 items 大字段）全量回传
     const ORDER_PROJECTION = {
       _openid: true, orderNo: true, status: true, payStatus: true, total: true,
+      transactionId: true, refundAmount: true, refundStatus: true, refundedAt: true,
       createdAt: true, updatedAt: true, paidAt: true, payAt: true, paymentAt: true,
       completedAt: true, shippedAt: true, afterSaleUpdatedAt: true, afterSaleStatus: true,
       consignee: true, name: true, phone: true, mobile: true, contactName: true
@@ -2593,11 +2735,15 @@ async function getDashboard() {
     const RESERVATION_PROJECTION = {
       _openid: true, name: true, customerName: true, phone: true, mobile: true,
       day: true, date: true, time: true, roomId: true, room: true, roomName: true,
-      status: true, people: true, count: true, createdAt: true, updatedAt: true, paidAt: true
+      status: true, payStatus: true, total: true, price: true, transactionId: true,
+      refundAmount: true, refundStatus: true, refundedAt: true,
+      people: true, count: true, createdAt: true, updatedAt: true, paidAt: true
     };
     const SIGNUP_PROJECTION = {
       _openid: true, eventTitle: true, title: true, name: true, customerName: true,
-      phone: true, mobile: true, status: true, people: true, count: true, createdAt: true
+      phone: true, mobile: true, status: true, payStatus: true, total: true, price: true,
+      transactionId: true, refundAmount: true, refundStatus: true, refundedAt: true,
+      people: true, count: true, createdAt: true, paidAt: true
     };
     const [orders, reservations, signups, events, rooms] = await Promise.all([
       readCollection("orders", { orderBy: "createdAt", limit: DASHBOARD_READ_LIMIT, field: ORDER_PROJECTION }),
@@ -2606,7 +2752,7 @@ async function getDashboard() {
       readCollection("events", { orderBy: "sort", order: "asc", limit: 50 }),
       readCollection("rooms", { orderBy: "sort", order: "asc", limit: 50 })
     ]);
-    const orderSummary = summarizeOrders(orders);
+    const orderSummary = summarizeOrders(orders, reservations, signups);
     const today = todayKey();
     const customers = summarizeCustomers(orders, reservations, signups);
 
@@ -2616,7 +2762,8 @@ async function getDashboard() {
         summary: Object.assign({}, orderSummary, {
           todayReservations: reservations.filter((item) => item.day === today && item.status !== "已取消").length,
           todaySignups: signups.filter((item) => dateKey(item.createdAt) === today && item.status !== "已取消").length,
-          newCustomers: customers.filter((item) => dateKey(item.lastSeenAt) === today).length,
+          newCustomers: customers.filter((item) => dateKey(item.firstSeenAt) === today).length,
+          activeCustomersToday: customers.filter((item) => dateKey(item.lastSeenAt) === today).length,
           pendingReservations: reservations.filter((item) => item.status === "待支付" || item.status === "待确认").length,
           pendingSignups: signups.filter((item) => item.status === "待确认").length
         }),
@@ -2658,7 +2805,12 @@ function ledgerTypeLabel(type) {
   const labels = {
     wechat_recharge: "微信充值",
     test_recharge: "模拟充值",
-    reservation_payment: "余额支付",
+    order_payment: "订单余额支付",
+    reservation_payment: "茶室余额支付",
+    signup_payment: "活动余额支付",
+    order_refund: "订单退款",
+    reservation_refund: "预约退款",
+    signup_refund: "活动退款",
     recharge_refund: "充值退款",
     balance_adjustment: "余额调整"
   };
@@ -2666,8 +2818,17 @@ function ledgerTypeLabel(type) {
 }
 
 function ledgerSignedFen(record = {}) {
-  const amountFen = number(record.amountFen);
-  return /payment|consume|spend|debit/i.test(String(record.type || "")) ? -amountFen : amountFen;
+  const raw = Number(record.amountFen);
+  if (Number.isFinite(raw) && raw !== 0) {
+    if (raw < 0) return Math.round(raw);
+    if (record.direction === "debit" || /payment|consume|spend|debit/i.test(String(record.type || ""))) {
+      return -Math.round(raw);
+    }
+    return Math.round(raw);
+  }
+  const p = Number(record.principalFen) || 0;
+  const b = Number(record.bonusFen) || 0;
+  return Math.round(p + b);
 }
 
 function summarizeMembers(members, wallets, recharges, ledger, orders) {
@@ -4302,21 +4463,28 @@ function adminProfile() {
 
 async function getAnalytics(event = {}) {
   const rangeDays = normalizeRangeDays(event.rangeDays);
-  const [orders, reservations, signups] = await Promise.all([
-    readCollection("orders", { orderBy: "createdAt", limit: ANALYTICS_READ_LIMIT }),
-    readCollection("reservations", { orderBy: "createdAt", limit: ANALYTICS_READ_LIMIT }),
-    readCollection("event_signups", { orderBy: "createdAt", limit: ANALYTICS_READ_LIMIT })
+  // 按「2 倍周期 + 30 天退款缓冲」分页拉取，避免 90 天环比场景被 1000 条截断
+  const windowStart = new Date(Date.now() - (rangeDays * 2 + 30) * 24 * 60 * 60 * 1000);
+  const windowWhere = { createdAt: _.gte(windowStart) };
+  const [ordersMeta, reservationsMeta, signupsMeta] = await Promise.all([
+    readAllCollectionWithMeta("orders", { where: windowWhere, orderBy: "createdAt", maxRows: ANALYTICS_READ_LIMIT }),
+    readAllCollectionWithMeta("reservations", { where: windowWhere, orderBy: "createdAt", maxRows: ANALYTICS_READ_LIMIT }),
+    readAllCollectionWithMeta("event_signups", { where: windowWhere, orderBy: "createdAt", maxRows: ANALYTICS_READ_LIMIT })
   ]);
 
+  const analytics = buildAnalytics({
+    orders: ordersMeta.rows,
+    reservations: reservationsMeta.rows,
+    signups: signupsMeta.rows,
+    rangeDays,
+    readLimit: ANALYTICS_READ_LIMIT
+  });
+  if (analytics.scope) {
+    analytics.scope.limited = Boolean(ordersMeta.truncated || reservationsMeta.truncated || signupsMeta.truncated);
+  }
   return {
     ok: true,
-    analytics: buildAnalytics({
-      orders,
-      reservations,
-      signups,
-      rangeDays,
-      readLimit: ANALYTICS_READ_LIMIT
-    })
+    analytics
   };
 }
 
@@ -5287,84 +5455,107 @@ exports.main = async (event = {}, context = {}) => {
     }
     if (action === "getMemberFinanceReport") {
       const [
-        members,
-        wallets,
-        recharges,
-        ledger,
-        orders,
-        reservations,
-        signups,
-        teaProducts,
-        drinks,
-        giftBoxPlans,
-        overrides
+        membersMeta,
+        walletsMeta,
+        rechargesMeta,
+        ledgerMeta,
+        ordersMeta,
+        reservationsMeta,
+        signupsMeta,
+        teaProductsMeta,
+        drinksMeta,
+        giftBoxPlansMeta,
+        overridesMeta
       ] = await Promise.all([
-        readAllCollection("members"),
-        readAllCollection("wallet_accounts"),
-        readAllCollection("recharge_orders"),
-        readAllCollection("wallet_ledger"),
-        readAllCollection("orders"),
-        readAllCollection("reservations"),
-        readAllCollection("event_signups"),
-        readAllCollection("tea_products"),
-        readAllCollection("drinks"),
-        readAllCollection("gift_box_plans"),
-        readAllCollection("finance_overrides")
+        readAllCollectionWithMeta("members"),
+        readAllCollectionWithMeta("wallet_accounts"),
+        readAllCollectionWithMeta("recharge_orders"),
+        readAllCollectionWithMeta("wallet_ledger"),
+        readAllCollectionWithMeta("orders"),
+        readAllCollectionWithMeta("reservations"),
+        readAllCollectionWithMeta("event_signups"),
+        readAllCollectionWithMeta("tea_products"),
+        readAllCollectionWithMeta("drinks"),
+        readAllCollectionWithMeta("gift_box_plans"),
+        readAllCollectionWithMeta("finance_overrides")
       ]);
+      const truncatedCollections = [
+        ["members", membersMeta],
+        ["wallet_accounts", walletsMeta],
+        ["recharge_orders", rechargesMeta],
+        ["wallet_ledger", ledgerMeta],
+        ["orders", ordersMeta],
+        ["reservations", reservationsMeta],
+        ["event_signups", signupsMeta],
+        ["finance_overrides", overridesMeta]
+      ].filter(([, meta]) => meta.truncated).map(([name]) => name);
       const report = buildMemberFinanceReport({
-        members,
-        wallets,
-        recharges,
-        ledger,
-        orders,
-        reservations,
-        signups,
-        teaProducts,
-        drinks,
-        giftBoxPlans,
-        overrides,
+        members: membersMeta.rows,
+        wallets: walletsMeta.rows,
+        recharges: rechargesMeta.rows,
+        ledger: ledgerMeta.rows,
+        orders: ordersMeta.rows,
+        reservations: reservationsMeta.rows,
+        signups: signupsMeta.rows,
+        teaProducts: teaProductsMeta.rows,
+        drinks: drinksMeta.rows,
+        giftBoxPlans: giftBoxPlansMeta.rows,
+        overrides: overridesMeta.rows,
         startMonth: cleanText(event.startMonth, 12),
         endMonth: cleanText(event.endMonth, 12)
       });
+      report.dataScope = {
+        maxRows: FINANCE_READ_LIMIT,
+        truncated: truncatedCollections.length > 0,
+        truncatedCollections
+      };
       return { ok: true, report };
     }
     if (action === "getWechatCashbookReport") {
       const [
         settingsRes,
-        members,
-        recharges,
-        orders,
-        reservations,
-        signups,
-        teaProducts,
-        drinks,
-        giftBoxPlans,
-        overrides
+        membersMeta,
+        rechargesMeta,
+        ordersMeta,
+        reservationsMeta,
+        signupsMeta,
+        teaProductsMeta,
+        drinksMeta,
+        giftBoxPlansMeta,
+        overridesMeta
       ] = await Promise.all([
         getSettings(),
-        readAllCollection("members"),
-        readAllCollection("recharge_orders"),
-        readAllCollection("orders"),
-        readAllCollection("reservations"),
-        readAllCollection("event_signups"),
-        readAllCollection("tea_products"),
-        readAllCollection("drinks"),
-        readAllCollection("gift_box_plans"),
-        readAllCollection("finance_overrides")
+        readAllCollectionWithMeta("members"),
+        readAllCollectionWithMeta("recharge_orders"),
+        readAllCollectionWithMeta("orders"),
+        readAllCollectionWithMeta("reservations"),
+        readAllCollectionWithMeta("event_signups"),
+        readAllCollectionWithMeta("tea_products"),
+        readAllCollectionWithMeta("drinks"),
+        readAllCollectionWithMeta("gift_box_plans"),
+        readAllCollectionWithMeta("finance_overrides")
       ]);
+      const truncatedCollections = [
+        ["members", membersMeta],
+        ["recharge_orders", rechargesMeta],
+        ["orders", ordersMeta],
+        ["reservations", reservationsMeta],
+        ["event_signups", signupsMeta],
+        ["finance_overrides", overridesMeta]
+      ].filter(([, meta]) => meta.truncated).map(([name]) => name);
       const feeRate = event.wechatFeeRatePercent !== undefined && event.wechatFeeRatePercent !== ""
         ? Number(event.wechatFeeRatePercent)
         : Number((settingsRes && settingsRes.settings && settingsRes.settings.wechatFeeRatePercent) ?? 0.54);
       const report = buildWechatCashbookReport({
-        members,
-        recharges,
-        orders,
-        reservations,
-        signups,
-        teaProducts,
-        drinks,
-        giftBoxPlans,
-        overrides,
+        members: membersMeta.rows,
+        recharges: rechargesMeta.rows,
+        orders: ordersMeta.rows,
+        reservations: reservationsMeta.rows,
+        signups: signupsMeta.rows,
+        teaProducts: teaProductsMeta.rows,
+        drinks: drinksMeta.rows,
+        giftBoxPlans: giftBoxPlansMeta.rows,
+        overrides: overridesMeta.rows,
         month: cleanText(event.month, 12),
         startDate: cleanText(event.startDate, 12),
         endDate: cleanText(event.endDate, 12),
@@ -5372,6 +5563,11 @@ exports.main = async (event = {}, context = {}) => {
         openingBalanceYuan: Number(event.openingBalanceYuan) || 0,
         wechatFeeRatePercent: Number.isFinite(feeRate) ? feeRate : 0.54
       });
+      report.dataScope = {
+        maxRows: FINANCE_READ_LIMIT,
+        truncated: truncatedCollections.length > 0,
+        truncatedCollections
+      };
       return { ok: true, report };
     }
     if (action === "saveFinanceOverride") {
@@ -5380,36 +5576,46 @@ exports.main = async (event = {}, context = {}) => {
       if (!key) {
         return { ok: false, message: "缺少财务记录标识 key" };
       }
+      const hasField = (field) => Object.prototype.hasOwnProperty.call(data, field);
       const parseOptionalYuan = (v) => {
         if (v === undefined || v === null || v === "") return null;
         const n = Number(v);
         if (!Number.isFinite(n) || n < 0) return null;
         return Math.round(n * 100) / 100;
       };
+      const parseOptionalSignedYuan = (v) => {
+        if (v === undefined || v === null || v === "") return null;
+        const n = Number(v);
+        if (!Number.isFinite(n)) return null;
+        return Math.round(n * 100) / 100;
+      };
+      // 仅增量合并本次提交的字段，避免会员表与出纳日记账共用 overrideKey 时互相覆盖清空
       const patch = {
         key,
-        settlementDate: cleanText(data.settlementDate, 12),
-        settlementMonth: cleanText(data.settlementMonth, 12),
-        summary: cleanText(data.summary, 60),
-        incomeYuan: parseOptionalYuan(data.incomeYuan),
-        expenseYuan: parseOptionalYuan(data.expenseYuan),
-        feeYuan: parseOptionalYuan(data.feeYuan),
-        teaCostYuan: parseOptionalYuan(data.teaCostYuan),
-        boxCostYuan: parseOptionalYuan(data.boxCostYuan),
-        invoiceStatus: cleanText(data.invoiceStatus, 40),
-        remark: cleanText(data.remark, 60),
-        productSummary: cleanText(data.productSummary, 160),
         updatedBy: caller.username || caller.uid || ""
       };
+      if (hasField("settlementDate")) patch.settlementDate = cleanText(data.settlementDate, 12);
+      if (hasField("settlementMonth")) patch.settlementMonth = cleanText(data.settlementMonth, 12);
+      if (hasField("summary")) patch.summary = cleanText(data.summary, 60);
+      if (hasField("incomeYuan")) patch.incomeYuan = parseOptionalYuan(data.incomeYuan);
+      if (hasField("expenseYuan")) patch.expenseYuan = parseOptionalYuan(data.expenseYuan);
+      if (hasField("feeYuan")) patch.feeYuan = parseOptionalSignedYuan(data.feeYuan);
+      if (hasField("teaCostYuan")) patch.teaCostYuan = parseOptionalYuan(data.teaCostYuan);
+      if (hasField("boxCostYuan")) patch.boxCostYuan = parseOptionalYuan(data.boxCostYuan);
+      if (hasField("invoiceStatus")) patch.invoiceStatus = cleanText(data.invoiceStatus, 40);
+      if (hasField("remark")) patch.remark = cleanText(data.remark, 60);
+      if (hasField("productSummary")) patch.productSummary = cleanText(data.productSummary, 160);
       await upsertRecord("finance_overrides", "key", key, patch);
       await writeAdminAuditLog(caller, "saveFinanceOverride", {
         key,
+        fields: Object.keys(patch).filter((k) => k !== "key" && k !== "updatedBy"),
         settlementDate: patch.settlementDate,
         settlementMonth: patch.settlementMonth,
         teaCostYuan: patch.teaCostYuan,
         boxCostYuan: patch.boxCostYuan,
         feeYuan: patch.feeYuan,
-        incomeYuan: patch.incomeYuan
+        incomeYuan: patch.incomeYuan,
+        expenseYuan: patch.expenseYuan
       });
       return { ok: true, key, override: patch };
     }

@@ -150,4 +150,140 @@ const {
   assert.strictEqual(cashbookWithEvent.rows.some((r) => r.sourceType === "signup" && r.grossYuan === 128), true);
 }
 
-console.log("finance reports regression: ok");
+// 5. 验证部分退款 / paid_retained / 大写 refundStatus / refundAmount / 退款退手续费 / 排除非微信预约
+{
+  const reservations = [
+    // 微信部分退款预约（总价 200，退 80，payStatus=partial_refunded, refundStatus=SUCCESS, refundAmount=80）
+    {
+      _id: "res_partial", _openid: "o1", reservationNo: "R1", roomName: "听竹", day: "2026-10-12", time: "14:00",
+      payMode: "wechat", payStatus: "partial_refunded", refundStatus: "SUCCESS",
+      total: 200, refundAmount: 80, transactionId: "tx_r1",
+      paidAt: "2026-10-10T10:00:00+08:00", refundedAt: "2026-10-11T12:00:00+08:00"
+    },
+    // 超时取消保留不退款预约（payStatus=paid_retained，必须计入收入且不产生退款行）
+    {
+      _id: "res_retained", _openid: "o1", reservationNo: "R2", roomName: "观云", day: "2026-10-15", time: "15:00",
+      payMode: "wechat", payStatus: "paid_retained", status: "已取消",
+      total: 150, transactionId: "tx_r2", paidAt: "2026-10-13T10:00:00+08:00"
+    },
+    // 线下手动预约（无 transactionId、payMode=manual），严禁混入微信出纳账
+    {
+      _id: "res_manual", _openid: "o1", reservationNo: "R3", roomName: "清风", day: "2026-10-16", time: "10:00",
+      payMode: "manual", payStatus: "paid", status: "已完成",
+      total: 300, paidAt: "2026-10-14T10:00:00+08:00"
+    },
+    // 全额退款预约（200 收入扣 1.08 手续费 = 198.92；全退退回 1.08 手续费，净支出 198.92，净结余 0）
+    {
+      _id: "res_fullref", _openid: "o1", reservationNo: "R4", roomName: "松韵", day: "2026-10-20", time: "14:00",
+      payMode: "wechat", payStatus: "refunded", refundStatus: "SUCCESS", status: "已取消",
+      total: 200, refundAmount: 200, transactionId: "tx_r4",
+      paidAt: "2026-10-18T10:00:00+08:00", refundedAt: "2026-10-19T12:00:00+08:00"
+    }
+  ];
+
+  const cb = buildWechatCashbookReport({
+    members: [], recharges: [], orders: [], reservations, signups: [],
+    teaProducts: [], drinks: [], giftBoxPlans: [], overrides: [],
+    month: "2026-10", dateField: "settlement", openingBalanceYuan: 0, wechatFeeRatePercent: 0.54
+  });
+
+  // 应有：3 笔微信预约收入 + 2 笔退款支出 = 5 行（res_manual 被排除）
+  assert.strictEqual(cb.rows.length, 5);
+  assert.strictEqual(cb.rows.some((r) => r.sourceId === "res_manual"), false);
+  assert.strictEqual(cb.rows.some((r) => r.sourceId === "res_retained" && r.grossYuan === 150), true);
+
+  const partialRefundRow = cb.rows.find((r) => r.overrideKey === "refund_reservation:res_partial");
+  assert.ok(partialRefundRow);
+  // 80 * 0.54% = 0.43 -> 净退款支出 79.57，手续费冲回 -0.43
+  assert.strictEqual(partialRefundRow.feeYuan, -0.43);
+  assert.strictEqual(partialRefundRow.expenseYuan, 79.57);
+
+  const fullRefundRow = cb.rows.find((r) => r.overrideKey === "refund_reservation:res_fullref");
+  assert.ok(fullRefundRow);
+  assert.strictEqual(fullRefundRow.feeYuan, -1.08);
+  assert.strictEqual(fullRefundRow.expenseYuan, 198.92);
+}
+
+// 6. 验证会员信息表：手动增加余额 + 余额支付预约退款 + 月末勾稽差额为 0
+{
+  const members = [{ _id: "m10", _openid: "o10", name: "阿茶", createdAt: "2026-10-01T09:00:00+08:00", status: "active" }];
+  // 10.02 充 500 送 100 (+600) -> 10.03 后台手动赠送 +50 -> 10.05 预约余额付 200 (-200) -> 10.06 预约部分退款 +80 -> 余额 530
+  const wallets = [{ _id: "w10", _openid: "o10", memberId: "m10", balanceFen: 53000, principalBalanceFen: 40000, bonusBalanceFen: 13000 }];
+  const recharges = [{ _id: "rc10", _openid: "o10", memberId: "m10", payStatus: "paid", principalFen: 50000, bonusFen: 10000, creditFen: 60000, paidAt: "2026-10-02T10:00:00+08:00" }];
+  const reservations = [{
+    _id: "res10", _openid: "o10", reservationNo: "R10", roomName: "听竹", day: "2026-10-08",
+    payMode: "balance", payStatus: "partial_refunded", refundStatus: "SUCCESS",
+    total: 200, refundAmount: 80, paidAt: "2026-10-05T10:00:00+08:00", refundedAt: "2026-10-06T10:00:00+08:00"
+  }];
+  const ledger = [
+    { _id: "l10_1", _openid: "o10", walletId: "w10", type: "wechat_recharge", status: "posted", amountFen: 60000, principalFen: 50000, bonusFen: 10000, createdAt: "2026-10-02T10:00:00+08:00" },
+    { _id: "l10_2", _openid: "o10", walletId: "w10", type: "balance_adjustment", direction: "credit", status: "posted", amountFen: 5000, principalFen: 0, bonusFen: 5000, reason: "门店补偿", createdAt: "2026-10-03T10:00:00+08:00" },
+    { _id: "l10_3", _openid: "o10", walletId: "w10", type: "reservation_payment", status: "posted", amountFen: -20000, principalFen: -16667, bonusFen: -3333, createdAt: "2026-10-05T10:00:00+08:00" },
+    { _id: "l10_4", _openid: "o10", walletId: "w10", type: "reservation_refund", status: "posted", amountFen: 8000, principalFen: 6667, bonusFen: 1333, reason: "预约部分退款", createdAt: "2026-10-06T10:00:00+08:00" }
+  ];
+
+  const rep = buildMemberFinanceReport({
+    members, wallets, recharges, ledger, orders: [], reservations, signups: [],
+    teaProducts: [], drinks: [], giftBoxPlans: [], overrides: [],
+    startMonth: "2026-10", endMonth: "2026-10"
+  });
+  const oct = rep.members[0].months["2026-10"];
+  // 充值本金 500，实际增额 600 + 50 = 650；消费 200 - 80 = 120；期末 530；650 - 120 === 530，勾稽差额为 0
+  assert.strictEqual(rep.summary.totalRechargePrincipal, 500);
+  assert.strictEqual(rep.summary.totalActualCredit, 650);
+  assert.strictEqual(rep.summary.totalConsumption, 120);
+  assert.strictEqual(rep.summary.endingBalance, 530);
+  assert.strictEqual(rep.summary.reconciliationDiffCount, 0);
+  assert.strictEqual(oct.reconciliationDiff, 0);
+}
+
+// 7. 验证 analytics.js：北京时间跨午夜归属 + 茶室/活动并入营收 + 退款按退款日扣减 + 热门商品占比不超 100%
+{
+  const { buildAnalytics, dateKey } = require("../cloudfunctions/manageOperations/analytics");
+  // UTC 2026-11-30 16:30:00 === 北京时间 2026-12-01 00:30:00
+  assert.strictEqual(dateKey("2026-11-30T16:30:00.000Z"), "2026-12-01");
+
+  const analytics = buildAnalytics({
+    orders: [
+      {
+        _id: "o_a1", payStatus: "paid", status: "已完成", bizType: "retail",
+        total: 100, // 折后 100，商品原价小计 150
+        paidAt: "2026-11-30T16:30:00.000Z", // 北京时间 12-01
+        items: [
+          { name: "白茶", type: "tea", quantity: 1, lineTotal: 90 },
+          { name: "红茶", type: "tea", quantity: 1, lineTotal: 60 }
+        ]
+      }
+    ],
+    reservations: [
+      {
+        _id: "r_a1", payStatus: "partial_refunded", status: "已取消",
+        total: 200, refundAmount: 50,
+        createdAt: "2026-11-30T17:00:00.000Z",
+        paidAt: "2026-11-30T17:00:00.000Z", // 北京时间 12-01
+        refundedAt: "2026-12-01T02:00:00.000Z" // 北京时间 12-01
+      }
+    ],
+    signups: [
+      {
+        _id: "s_a1", payStatus: "paid", status: "已确认",
+        total: 80, createdAt: "2026-12-01T03:00:00.000Z", paidAt: "2026-12-01T03:00:00.000Z"
+      }
+    ],
+    rangeDays: 7,
+    now: new Date("2026-12-01T04:00:00.000Z") // 北京时间 2026-12-01 12:00
+  });
+
+  // 总毛营收 = 100 + 200 + 80 = 380；退款 = 50；净营收 = 330
+  assert.strictEqual(analytics.summary.grossRevenue, 380);
+  assert.strictEqual(analytics.summary.refunds, 50);
+  assert.strictEqual(analytics.summary.revenue, 330);
+  // 渠道包含零售茶品、茶室预约、茶事活动
+  assert.strictEqual(analytics.channels.some((c) => c.key === "reservation" && c.amount === 200), true);
+  assert.strictEqual(analytics.channels.some((c) => c.key === "event" && c.amount === 80), true);
+  // 商品占比之和应为 60% + 40% = 100%（不会因为优惠券超过 100%）
+  const shareSum = analytics.topItems.reduce((s, i) => s + i.share, 0);
+  assert.strictEqual(shareSum, 100);
+}
+
+console.log("finance & analytics reports regression: ok");

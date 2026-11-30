@@ -374,18 +374,73 @@ function computeMemberBalanceAt(wallet, postedLedger, monthEndMs, earliestActivi
   };
 }
 
+const PAID_FINANCE_STATUSES = new Set([
+  "paid",
+  "partial_refunded",
+  "refunded",
+  "paid_retained",
+  "refunding"
+]);
+
+function hasBeenPaid(record = {}) {
+  if (!record) return false;
+  const ps = String(record.payStatus || "").toLowerCase();
+  return PAID_FINANCE_STATUSES.has(ps);
+}
+
+function resolveRefundAmountYuan(record = {}, fallbackTotal = 0) {
+  if (!record) return 0;
+  const explicit =
+    optionalNum(record.refundAmount) ??
+    optionalNum(record.refundAmountYuan) ??
+    optionalNum(record.cancelRefundAmount) ??
+    optionalNum(record.refundedAmount) ??
+    (optionalNum(record.refundAmountFen) !== null ? num(record.refundAmountFen) / 100 : null);
+  if (explicit !== null && explicit > 0) {
+    const capped = fallbackTotal > 0 ? Math.min(fallbackTotal, explicit) : explicit;
+    return round2(capped);
+  }
+  const ps = String(record.payStatus || "").toLowerCase();
+  const rs = String(record.refundStatus || "").toLowerCase();
+  const st = String(record.status || "");
+  if (ps === "refunded" || rs === "success" || rs === "existing" || st.includes("已退款")) {
+    return round2(Math.max(0, num(fallbackTotal)));
+  }
+  return 0;
+}
+
+function hasSucceededRefund(record = {}, fallbackTotal = 0) {
+  if (!record) return false;
+  const ps = String(record.payStatus || "").toLowerCase();
+  const rs = String(record.refundStatus || "").toLowerCase();
+  const st = String(record.status || "");
+  if (ps === "refunded" || ps === "partial_refunded" || rs === "success" || rs === "existing" || st.includes("已退款")) {
+    return resolveRefundAmountYuan(record, fallbackTotal) > 0;
+  }
+  const explicit =
+    optionalNum(record.refundAmount) ??
+    optionalNum(record.refundAmountYuan) ??
+    optionalNum(record.cancelRefundAmount) ??
+    optionalNum(record.refundedAmount) ??
+    (optionalNum(record.refundAmountFen) !== null ? num(record.refundAmountFen) / 100 : null);
+  return explicit !== null && explicit > 0;
+}
+
+function isWechatPaidReservation(res = {}) {
+  if (!res) return false;
+  const mode = String(res.payMode || "").toLowerCase();
+  if (mode === "wechat") return true;
+  if (mode) return false;
+  // 历史微信预约尚未写 payMode，但已有微信 transactionId
+  return Boolean(res.transactionId);
+}
+
 function isPaidOrderNotCancelled(order = {}) {
-  if (!order || order.payStatus !== "paid") return false;
-  const status = String(order.status || "");
-  if (status.includes("已取消") || status.includes("已退款")) return false;
-  return true;
+  return Boolean(order && hasBeenPaid(order));
 }
 
 function isPaidReservationNotCancelled(res = {}) {
-  if (!res || res.payStatus !== "paid") return false;
-  const status = String(res.status || "");
-  if (status.includes("已取消") || status.includes("已退款")) return false;
-  return true;
+  return Boolean(res && hasBeenPaid(res));
 }
 
 function buildMemberFinanceReport({
@@ -443,7 +498,7 @@ function buildMemberFinanceReport({
   };
 
   (recharges || []).forEach((r) => {
-    if (!r || r.payStatus !== "paid") return;
+    if (!r || !hasBeenPaid(r)) return;
     trackMonth(r.paidAt || r.updatedAt || r.createdAt);
     pushMap(rechargesByKey, r._openid, r);
     if (r.memberId && r.memberId !== r._openid) pushMap(rechargesByKey, r.memberId, r);
@@ -476,8 +531,7 @@ function buildMemberFinanceReport({
 
   const signupsByOpenid = new Map();
   (signups || []).forEach((s) => {
-    if (!s || s.payStatus !== "paid" || s.payMode !== "balance") return;
-    if (String(s.status || "").includes("已取消")) return;
+    if (!s || !hasBeenPaid(s) || s.payMode !== "balance") return;
     if (num(s.total || s.price) <= 0) return;
     trackMonth(s.paidAt || s.createdAt);
     pushMap(signupsByOpenid, s._openid, s);
@@ -501,7 +555,9 @@ function buildMemberFinanceReport({
       endBalanceTotal: 0,
       endPrincipalTotal: 0,
       endBonusTotal: 0,
-      missingCostCount: 0
+      missingCostCount: 0,
+      reconciliationDiffCount: 0,
+      reconciliationDiffTotal: 0
     };
   });
 
@@ -566,11 +622,13 @@ function buildMemberFinanceReport({
             id: r._id || r.orderNo,
             orderNo: r.orderNo || "",
             rechargeDate: formatBjtDate(r.paidAt || r.updatedAt || r.createdAt, "."),
+            settlementDate: (ov && cleanText(ov.settlementDate, 10)) || "",
             settlementMonth,
             estimatedMonth: est.estimatedMonth,
             rechargePrincipal: principalYuan,
             actualCredit: creditYuan,
-            isOverridden: Boolean(ov && (ov.settlementMonth || ov.settlementDate))
+            isOverridden: Boolean(ov && (ov.settlementMonth || ov.settlementDate)),
+            rawOverride: ov || null
           };
         });
 
@@ -596,7 +654,8 @@ function buildMemberFinanceReport({
           productSummary,
           teaCostYuan: costs.teaCostYuan,
           boxCostYuan: costs.boxCostYuan,
-          costSource: costs.costSource
+          costSource: costs.costSource,
+          rawOverride: ov || null
         });
       });
 
@@ -621,7 +680,8 @@ function buildMemberFinanceReport({
             || `茶室预约(${cleanText(res.roomName || "茶室", 30)} ${cleanText(res.day, 12)})`,
           teaCostYuan,
           boxCostYuan,
-          costSource: ov && (teaCostYuan !== null || boxCostYuan !== null) ? "override" : "reservation"
+          costSource: ov && (teaCostYuan !== null || boxCostYuan !== null) ? "override" : "reservation",
+          rawOverride: ov || null
         });
       });
 
@@ -646,43 +706,119 @@ function buildMemberFinanceReport({
             || `茶事活动(${cleanText(s.title || "活动", 30)})`,
           teaCostYuan,
           boxCostYuan,
-          costSource: ov && (teaCostYuan !== null || boxCostYuan !== null) ? "override" : "signup"
+          costSource: ov && (teaCostYuan !== null || boxCostYuan !== null) ? "override" : "signup",
+          rawOverride: ov || null
         });
       });
 
-      // 3. 后台手动余额扣减（柜台礼盒/茶品扣款）
+      // 3. 钱包流水补充：手动增减余额、余额支付退款、充值退款（保证月末余额可勾稽）
       memberLedger.forEach((entry) => {
-        if (entry.type !== "balance_adjustment") return;
-        const signedFen = ledgerSignedAmountFen(entry);
-        if (signedFen >= 0) return;
         const t = toMs(entry.createdAt || entry.updatedAt);
         if (t < bounds.startMs || t > bounds.endMs) return;
-        const overrideKey = `ledger:${entry._id}`;
-        const ov = overrideMap.get(overrideKey) || null;
-        const amount = round2(Math.abs(signedFen) / 100);
-        const teaCost = ov && optionalNum(ov.teaCostYuan) !== null
-          ? round2(ov.teaCostYuan)
-          : (optionalNum(entry.teaCostYuan) !== null ? round2(entry.teaCostYuan) : null);
-        const boxCost = ov && optionalNum(ov.boxCostYuan) !== null
-          ? round2(ov.boxCostYuan)
-          : (optionalNum(entry.boxCostYuan) !== null ? round2(entry.boxCostYuan) : null);
-        consumptions.push({
-          overrideKey,
-          sourceType: "ledger",
-          sourceId: entry._id,
-          orderNo: entry.requestId || "",
-          date: formatBjtDate(t, "."),
-          timeMs: t,
-          amount,
-          productSummary: (ov && cleanText(ov.productSummary, 160))
-            || cleanText(entry.productSummary || entry.reason, 160)
-            || "柜台余额扣款",
-          teaCostYuan: teaCost,
-          boxCostYuan: boxCost,
-          costSource: ov && (optionalNum(ov.teaCostYuan) !== null || optionalNum(ov.boxCostYuan) !== null)
-            ? "override"
-            : (teaCost !== null || boxCost !== null ? "snapshot" : "missing")
-        });
+        const type = String(entry.type || "").toLowerCase();
+        const parts = ledgerSignedParts(entry);
+        const signedFen = parts.amountFen;
+        if (!signedFen) return;
+
+        // 3a. 后台手动余额扣减（柜台礼盒/茶品扣款）
+        if (type === "balance_adjustment" && signedFen < 0) {
+          const overrideKey = `ledger:${entry._id}`;
+          const ov = overrideMap.get(overrideKey) || null;
+          const amount = round2(Math.abs(signedFen) / 100);
+          const teaCost = ov && optionalNum(ov.teaCostYuan) !== null
+            ? round2(ov.teaCostYuan)
+            : (optionalNum(entry.teaCostYuan) !== null ? round2(entry.teaCostYuan) : null);
+          const boxCost = ov && optionalNum(ov.boxCostYuan) !== null
+            ? round2(ov.boxCostYuan)
+            : (optionalNum(entry.boxCostYuan) !== null ? round2(entry.boxCostYuan) : null);
+          consumptions.push({
+            overrideKey,
+            sourceType: "ledger",
+            sourceId: entry._id,
+            orderNo: entry.requestId || "",
+            date: formatBjtDate(t, "."),
+            timeMs: t,
+            amount,
+            productSummary: (ov && cleanText(ov.productSummary, 160))
+              || cleanText(entry.productSummary || entry.reason, 160)
+              || "柜台余额扣款",
+            teaCostYuan: teaCost,
+            boxCostYuan: boxCost,
+            costSource: ov && (optionalNum(ov.teaCostYuan) !== null || optionalNum(ov.boxCostYuan) !== null)
+              ? "override"
+              : (teaCost !== null || boxCost !== null ? "snapshot" : "missing"),
+            rawOverride: ov || null
+          });
+          return;
+        }
+
+        // 3b. 后台手动增加余额（赠送/补偿）
+        if (type === "balance_adjustment" && signedFen > 0) {
+          const creditYuan = round2(signedFen / 100);
+          const principalYuan = round2(Math.max(0, parts.principalFen) / 100);
+          monthTotals[monthKey].rechargePrincipal = round2(monthTotals[monthKey].rechargePrincipal + principalYuan);
+          monthTotals[monthKey].actualCredit = round2(monthTotals[monthKey].actualCredit + creditYuan);
+          monthRecharges.push({
+            overrideKey: `ledger_credit:${entry._id}`,
+            id: entry._id,
+            orderNo: entry.requestId || "",
+            rechargeDate: formatBjtDate(t, "."),
+            settlementDate: "",
+            settlementMonth: "人工增额",
+            estimatedMonth: "人工增额",
+            rechargePrincipal: principalYuan,
+            actualCredit: creditYuan,
+            isAdjustment: true,
+            isOverridden: false,
+            rawOverride: null
+          });
+          return;
+        }
+
+        // 3c. 充值退款（扣回充值本金与赠送额度）
+        if (type === "recharge_refund" && signedFen < 0) {
+          const principalYuan = round2(parts.principalFen / 100);
+          const creditYuan = round2(signedFen / 100);
+          monthTotals[monthKey].rechargePrincipal = round2(monthTotals[monthKey].rechargePrincipal + principalYuan);
+          monthTotals[monthKey].actualCredit = round2(monthTotals[monthKey].actualCredit + creditYuan);
+          monthRecharges.push({
+            overrideKey: `ledger_recharge_refund:${entry._id}`,
+            id: entry._id,
+            orderNo: entry.rechargeOrderNo || entry.requestId || "",
+            rechargeDate: formatBjtDate(t, "."),
+            settlementDate: "",
+            settlementMonth: "充值退款",
+            estimatedMonth: "充值退款",
+            rechargePrincipal: principalYuan,
+            actualCredit: creditYuan,
+            isAdjustment: true,
+            isOverridden: false,
+            rawOverride: null
+          });
+          return;
+        }
+
+        // 3d. 余额支付退款（预约/订单/活动退款退回余额，以负消费冲减当月消费额）
+        if (type.includes("refund") && signedFen > 0) {
+          const overrideKey = `ledger:${entry._id}`;
+          const ov = overrideMap.get(overrideKey) || null;
+          const refundYuan = round2(signedFen / 100);
+          consumptions.push({
+            overrideKey,
+            sourceType: "refund",
+            sourceId: entry._id,
+            orderNo: entry.reservationNo || entry.orderNo || entry.signupNo || entry.requestId || "",
+            date: formatBjtDate(t, "."),
+            timeMs: t,
+            amount: -refundYuan,
+            productSummary: (ov && cleanText(ov.productSummary, 160))
+              || `余额退款：${cleanText(entry.reason || "原路退回储值余额", 120)}`,
+            teaCostYuan: ov && optionalNum(ov.teaCostYuan) !== null ? round2(ov.teaCostYuan) : null,
+            boxCostYuan: ov && optionalNum(ov.boxCostYuan) !== null ? round2(ov.boxCostYuan) : null,
+            costSource: "refund",
+            rawOverride: ov || null
+          });
+        }
       });
 
       consumptions.sort((a, b) => a.timeMs - b.timeMs);
@@ -700,11 +836,24 @@ function buildMemberFinanceReport({
         }
       });
 
+      const prevEndBalance = computeMemberBalanceAt(wallet, memberLedger, bounds.startMs - 1, earliestActivityMs);
       const endBalance = computeMemberBalanceAt(wallet, memberLedger, bounds.endMs, earliestActivityMs);
+      let reconciliationDiff = 0;
       if (endBalance) {
         monthTotals[monthKey].endBalanceTotal = round2(monthTotals[monthKey].endBalanceTotal + endBalance.balance);
         monthTotals[monthKey].endPrincipalTotal = round2(monthTotals[monthKey].endPrincipalTotal + endBalance.principalBalance);
         monthTotals[monthKey].endBonusTotal = round2(monthTotals[monthKey].endBonusTotal + endBalance.bonusBalance);
+        const openingBal = prevEndBalance ? prevEndBalance.balance : 0;
+        const monthCreditSum = round2(monthRecharges.reduce((s, r) => s + num(r.actualCredit), 0));
+        const monthConsSum = round2(consumptions.reduce((s, c) => s + num(c.amount), 0));
+        const expectedEnd = round2(openingBal + monthCreditSum - monthConsSum);
+        reconciliationDiff = round2(endBalance.balance - expectedEnd);
+        if (Math.abs(reconciliationDiff) >= 0.01) {
+          monthTotals[monthKey].reconciliationDiffCount += 1;
+          monthTotals[monthKey].reconciliationDiffTotal = round2(
+            monthTotals[monthKey].reconciliationDiffTotal + Math.abs(reconciliationDiff)
+          );
+        }
       }
 
       const hasActivity = monthRecharges.length > 0 || consumptions.length > 0;
@@ -712,7 +861,8 @@ function buildMemberFinanceReport({
         recharges: monthRecharges,
         consumptions,
         endBalance: (hasActivity || (endBalance && endBalance.balance > 0)) ? endBalance : null,
-        hasActivity
+        hasActivity,
+        reconciliationDiff
       };
     });
 
@@ -740,7 +890,9 @@ function buildMemberFinanceReport({
     endingBalance: round2(lastTotals.endBalanceTotal || 0),
     endingPrincipalBalance: round2(lastTotals.endPrincipalTotal || 0),
     endingBonusBalance: round2(lastTotals.endBonusTotal || 0),
-    missingCostCount: months.reduce((s, m) => s + monthTotals[m].missingCostCount, 0)
+    missingCostCount: months.reduce((s, m) => s + monthTotals[m].missingCostCount, 0),
+    reconciliationDiffCount: months.reduce((s, m) => s + monthTotals[m].reconciliationDiffCount, 0),
+    reconciliationDiffTotal: round2(months.reduce((s, m) => s + monthTotals[m].reconciliationDiffTotal, 0))
   };
 
   return {
@@ -810,9 +962,65 @@ function buildWechatCashbookReport({
 
   const allRows = [];
 
+  const pushWechatRefundRow = ({
+    refundOverrideKey,
+    sourceId,
+    orderNo,
+    transactionId,
+    record,
+    grossYuan,
+    defaultSummary,
+    defaultProductSummary
+  }) => {
+    if (!hasSucceededRefund(record, grossYuan)) return;
+    const rov = overrideMap.get(refundOverrideKey) || null;
+    const refundDate = (rov && cleanText(rov.settlementDate, 10))
+      || formatBjtDate(record.refundedAt || record.updatedAt || record.paidAt, "-");
+    const refundGrossYuan = resolveRefundAmountYuan(record, grossYuan);
+    if (refundGrossYuan <= 0 && !(rov && optionalNum(rov.expenseYuan) !== null)) return;
+    // 微信支付退款通常按比例退回手续费，默认支出 = 退款总额 - 退回手续费，支持人工校准覆写
+    const refundGrossFen = roundFen(refundGrossYuan);
+    const defaultRefundFeeFen = Math.round(refundGrossFen * feeRate);
+    const feeYuan = rov && optionalNum(rov.feeYuan) !== null
+      ? round2(rov.feeYuan)
+      : round2(-defaultRefundFeeFen / 100);
+    const expenseYuan = rov && optionalNum(rov.expenseYuan) !== null
+      ? round2(rov.expenseYuan)
+      : round2(Math.max(0, (refundGrossFen + roundFen(feeYuan)) / 100));
+    if (expenseYuan <= 0) return;
+
+    allRows.push({
+      overrideKey: refundOverrideKey,
+      sourceType: "refund",
+      sourceId,
+      orderNo: orderNo || "",
+      transactionId: transactionId || "",
+      date: refundDate,
+      settlementDate: refundDate,
+      estimatedDate: refundDate,
+      paidDate: refundDate,
+      timeMs: toMs(record.refundedAt || record.updatedAt || record.paidAt) + 1,
+      summary: (rov && cleanText(rov.summary, 60)) || defaultSummary,
+      incomeYuan: 0,
+      expenseYuan,
+      invoiceStatus: (rov && cleanText(rov.invoiceStatus, 40)) || "",
+      remark: (rov && cleanText(rov.remark, 60)) || "微信小程序",
+      grossYuan: 0,
+      refundGrossYuan,
+      feeYuan,
+      teaCostYuan: null,
+      boxCostYuan: null,
+      costSource: "n/a",
+      productSummary: (rov && cleanText(rov.productSummary, 160)) || defaultProductSummary,
+      wxShippingUploaded: true,
+      isOverridden: Boolean(rov),
+      rawOverride: rov || null
+    });
+  };
+
   // 1. 微信小程序会员充值
   (recharges || []).forEach((r) => {
-    if (!r || r.payStatus !== "paid") return;
+    if (!r || !hasBeenPaid(r)) return;
     const payMode = String(r.payMode || "").toLowerCase();
     if (payMode === "manual") return;
     const grossFen = Math.max(0, Math.round(num(r.payAmountFen ?? r.principalFen)));
@@ -856,7 +1064,19 @@ function buildWechatCashbookReport({
       costSource: "n/a",
       productSummary: (ov && cleanText(ov.productSummary, 160)) || memberName,
       wxShippingUploaded: r.wxShippingUploaded === true,
-      isOverridden: Boolean(ov)
+      isOverridden: Boolean(ov),
+      rawOverride: ov || null
+    });
+
+    pushWechatRefundRow({
+      refundOverrideKey: `refund_recharge:${r._id || r.orderNo}`,
+      sourceId: r._id || r.orderNo,
+      orderNo: r.orderNo || r.rechargeNo || "",
+      transactionId: r.transactionId || "",
+      record: r,
+      grossYuan,
+      defaultSummary: "会员充值退款",
+      defaultProductSummary: `充值退款：${memberName}`
     });
   });
 
@@ -864,11 +1084,9 @@ function buildWechatCashbookReport({
   (orders || []).forEach((o) => {
     if (!o) return;
     if (o.payMode !== "wechat") return;
+    if (!hasBeenPaid(o)) return;
     const grossFen = Math.max(0, roundFen(o.total));
     if (grossFen <= 0) return;
-
-    const isPaid = o.payStatus === "paid" || o.payStatus === "refunded";
-    if (!isPaid) return;
 
     const overrideKey = `order:${o._id}`;
     const ov = overrideMap.get(overrideKey) || null;
@@ -912,54 +1130,28 @@ function buildWechatCashbookReport({
       costSource: costs.costSource,
       productSummary: (ov && cleanText(ov.productSummary, 160)) || formatOrderItemsSummary(o),
       wxShippingUploaded: o.wxShippingUploaded === true,
-      isOverridden: Boolean(ov)
+      isOverridden: Boolean(ov),
+      rawOverride: ov || null
     });
 
-    // 若订单后续发生微信退款，单列一条支出行便于核对
-    if (o.payStatus === "refunded" || o.refundStatus === "success" || String(o.status || "").includes("已退款")) {
-      const refundOverrideKey = `refund_order:${o._id}`;
-      const rov = overrideMap.get(refundOverrideKey) || null;
-      const refundDate = (rov && cleanText(rov.settlementDate, 10))
-        || formatBjtDate(o.refundedAt || o.updatedAt || o.paidAt, "-");
-      const refundYuan = rov && optionalNum(rov.expenseYuan) !== null
-        ? round2(rov.expenseYuan)
-        : round2(num(o.refundAmountYuan || (num(o.refundAmountFen) / 100) || o.total));
-      if (refundYuan > 0) {
-        allRows.push({
-          overrideKey: refundOverrideKey,
-          sourceType: "refund",
-          sourceId: o._id,
-          orderNo: o.orderNo || "",
-          transactionId: o.transactionId || "",
-          date: refundDate,
-          settlementDate: refundDate,
-          estimatedDate: refundDate,
-          paidDate: refundDate,
-          timeMs: toMs(o.refundedAt || o.updatedAt || o.paidAt) + 1,
-          summary: (rov && cleanText(rov.summary, 60)) || "微信小程序退款",
-          incomeYuan: 0,
-          expenseYuan: refundYuan,
-          invoiceStatus: (rov && cleanText(rov.invoiceStatus, 40)) || "",
-          remark: (rov && cleanText(rov.remark, 60)) || "微信小程序",
-          grossYuan: 0,
-          feeYuan: 0,
-          teaCostYuan: null,
-          boxCostYuan: null,
-          costSource: "n/a",
-          productSummary: (rov && cleanText(rov.productSummary, 160)) || `退款：${formatOrderItemsSummary(o)}`,
-          wxShippingUploaded: true,
-          isOverridden: Boolean(rov)
-        });
-      }
-    }
+    // 若订单后续发生微信全额/部分退款，单列一条支出行便于核对
+    pushWechatRefundRow({
+      refundOverrideKey: `refund_order:${o._id}`,
+      sourceId: o._id,
+      orderNo: o.orderNo || "",
+      transactionId: o.transactionId || "",
+      record: o,
+      grossYuan,
+      defaultSummary: "微信小程序退款",
+      defaultProductSummary: `退款：${formatOrderItemsSummary(o)}`
+    });
   });
 
-  // 3. 微信小程序微信直付茶室预约（排除余额支付）
+  // 3. 微信小程序微信直付茶室预约（严格限定微信支付，排除余额支付及非微信线下单）
   (reservations || []).forEach((res) => {
     if (!res) return;
-    if (res.payMode === "balance") return;
-    const isPaid = res.payStatus === "paid" || res.payStatus === "refunded";
-    if (!isPaid) return;
+    if (!isWechatPaidReservation(res)) return;
+    if (!hasBeenPaid(res)) return;
     const grossFen = Math.max(0, roundFen(res.total));
     if (grossFen <= 0) return;
 
@@ -1001,52 +1193,26 @@ function buildWechatCashbookReport({
       productSummary: (ov && cleanText(ov.productSummary, 160))
         || `${cleanText(res.roomName || "茶室", 30)} ${cleanText(res.day, 12)} ${cleanText(res.time, 12)}`.trim(),
       wxShippingUploaded: res.wxShippingUploaded === true,
-      isOverridden: Boolean(ov)
+      isOverridden: Boolean(ov),
+      rawOverride: ov || null
     });
 
-    if (res.payStatus === "refunded" || res.refundStatus === "success") {
-      const refundOverrideKey = `refund_reservation:${res._id}`;
-      const rov = overrideMap.get(refundOverrideKey) || null;
-      const refundDate = (rov && cleanText(rov.settlementDate, 10))
-        || formatBjtDate(res.refundedAt || res.updatedAt || res.paidAt, "-");
-      const refundYuan = rov && optionalNum(rov.expenseYuan) !== null
-        ? round2(rov.expenseYuan)
-        : round2(num(res.refundAmountYuan || (num(res.refundAmountFen) / 100) || res.total));
-      if (refundYuan > 0) {
-        allRows.push({
-          overrideKey: refundOverrideKey,
-          sourceType: "refund",
-          sourceId: res._id,
-          orderNo: res.reservationNo || "",
-          transactionId: res.transactionId || "",
-          date: refundDate,
-          settlementDate: refundDate,
-          estimatedDate: refundDate,
-          paidDate: refundDate,
-          timeMs: toMs(res.refundedAt || res.updatedAt || res.paidAt) + 1,
-          summary: (rov && cleanText(rov.summary, 60)) || "茶室预约退款",
-          incomeYuan: 0,
-          expenseYuan: refundYuan,
-          invoiceStatus: (rov && cleanText(rov.invoiceStatus, 40)) || "",
-          remark: (rov && cleanText(rov.remark, 60)) || "微信小程序",
-          grossYuan: 0,
-          feeYuan: 0,
-          teaCostYuan: null,
-          boxCostYuan: null,
-          costSource: "n/a",
-          productSummary: (rov && cleanText(rov.productSummary, 160)) || `退款：${cleanText(res.roomName || "茶室", 30)}`,
-          wxShippingUploaded: true,
-          isOverridden: Boolean(rov)
-        });
-      }
-    }
+    pushWechatRefundRow({
+      refundOverrideKey: `refund_reservation:${res._id}`,
+      sourceId: res._id,
+      orderNo: res.reservationNo || "",
+      transactionId: res.transactionId || "",
+      record: res,
+      grossYuan,
+      defaultSummary: "茶室预约退款",
+      defaultProductSummary: `退款：${cleanText(res.roomName || "茶室", 30)}`
+    });
   });
 
   // 4. 微信小程序微信直付活动报名（排除免费和余额支付）
   (signups || []).forEach((s) => {
     if (!s || s.payMode !== "wechat") return;
-    const isPaid = s.payStatus === "paid" || s.payStatus === "refunded";
-    if (!isPaid) return;
+    if (!hasBeenPaid(s)) return;
     const grossFen = Math.max(0, roundFen(s.total || s.price));
     if (grossFen <= 0) return;
 
@@ -1087,45 +1253,20 @@ function buildWechatCashbookReport({
       costSource: ov && (optionalNum(ov.teaCostYuan) !== null || optionalNum(ov.boxCostYuan) !== null) ? "override" : "n/a",
       productSummary: (ov && cleanText(ov.productSummary, 160)) || `${cleanText(s.title || "茶事活动", 40)} (${cleanText(s.name, 20)})`.trim(),
       wxShippingUploaded: s.wxShippingUploaded === true,
-      isOverridden: Boolean(ov)
+      isOverridden: Boolean(ov),
+      rawOverride: ov || null
     });
 
-    if (s.payStatus === "refunded" || s.refundStatus === "success") {
-      const refundOverrideKey = `refund_signup:${s._id}`;
-      const rov = overrideMap.get(refundOverrideKey) || null;
-      const refundDate = (rov && cleanText(rov.settlementDate, 10))
-        || formatBjtDate(s.refundedAt || s.updatedAt || s.paidAt, "-");
-      const refundYuan = rov && optionalNum(rov.expenseYuan) !== null
-        ? round2(rov.expenseYuan)
-        : round2(num(s.refundAmount || s.total || s.price));
-      if (refundYuan > 0) {
-        allRows.push({
-          overrideKey: refundOverrideKey,
-          sourceType: "refund",
-          sourceId: s._id,
-          orderNo: s.signupNo || "",
-          transactionId: s.transactionId || "",
-          date: refundDate,
-          settlementDate: refundDate,
-          estimatedDate: refundDate,
-          paidDate: refundDate,
-          timeMs: toMs(s.refundedAt || s.updatedAt || s.paidAt) + 1,
-          summary: (rov && cleanText(rov.summary, 60)) || "活动报名退款",
-          incomeYuan: 0,
-          expenseYuan: refundYuan,
-          invoiceStatus: (rov && cleanText(rov.invoiceStatus, 40)) || "",
-          remark: (rov && cleanText(rov.remark, 60)) || "微信小程序",
-          grossYuan: 0,
-          feeYuan: 0,
-          teaCostYuan: null,
-          boxCostYuan: null,
-          costSource: "n/a",
-          productSummary: (rov && cleanText(rov.productSummary, 160)) || `退款：${cleanText(s.title || "茶事活动", 40)}`,
-          wxShippingUploaded: true,
-          isOverridden: Boolean(rov)
-        });
-      }
-    }
+    pushWechatRefundRow({
+      refundOverrideKey: `refund_signup:${s._id}`,
+      sourceId: s._id,
+      orderNo: s.signupNo || "",
+      transactionId: s.transactionId || "",
+      record: s,
+      grossYuan,
+      defaultSummary: "活动报名退款",
+      defaultProductSummary: `退款：${cleanText(s.title || "茶事活动", 40)}`
+    });
   });
 
   const availableMonths = Array.from(new Set(
