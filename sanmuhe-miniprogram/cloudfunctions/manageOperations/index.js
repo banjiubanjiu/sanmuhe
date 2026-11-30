@@ -2,6 +2,7 @@ const cloud = require("wx-server-sdk");
 const { hydrateEnv } = require("./secrets");
 const { buildAnalytics, normalizeRangeDays } = require("./analytics");
 const { buildMemberFinanceReport, buildWechatCashbookReport, buildMonthlyReconciliationSummary } = require("./financeReports");
+const { syncWechatBills } = require("./wechatBillSync");
 const {
   uploadExpressShipping,
   uploadPickupOrOnsiteShipping,
@@ -336,6 +337,7 @@ const allowedActions = new Set([
   "saveCashbookOpeningBalance",
   "saveFinanceOverride",
   "batchSaveFinanceOverrides",
+  "syncWechatBills",
   "listContent",
   "saveContent",
   "deleteContent",
@@ -4306,9 +4308,10 @@ async function saveGiftBoxPlan(event, caller) {
   const description = cleanText(data.description, 1000);
   const priceMode = data.priceMode === "whole_box" ? "whole_box" : "per_brew";
   const boxFeeFen = Math.max(0, Math.round(Number(data.boxFeeFen) || 0));
-  const boxCostFen = data.boxCostFen !== undefined && data.boxCostFen !== null && data.boxCostFen !== ""
-    ? Math.max(0, Math.round(Number(data.boxCostFen) || 0))
-    : null;
+  if (data.boxCostFen === undefined || data.boxCostFen === null || data.boxCostFen === "" || !Number.isFinite(Number(data.boxCostFen)) || Number(data.boxCostFen) < 0) {
+    return { ok: false, message: "请填写礼盒包材成本（无成本请填 0）" };
+  }
+  const boxCostFen = Math.max(0, Math.round(Number(data.boxCostFen)));
   const selection = data.selection && typeof data.selection === "object" ? data.selection : {};
   const pool = Array.isArray(data.pool) ? data.pool : [];
   const stock = Math.max(0, Math.round(Number(data.stock) || 0));
@@ -4334,6 +4337,9 @@ async function saveGiftBoxPlan(event, caller) {
     }
     if (Math.round(Number(tea.priceFen) || 0) <= 0) {
       return { ok: false, message: `茶池「${cleanText(tea.name, 20)}」价格需大于 0` };
+    }
+    if (tea.teaCostFen === undefined || tea.teaCostFen === null || tea.teaCostFen === "" || !Number.isFinite(Number(tea.teaCostFen)) || Number(tea.teaCostFen) < 0) {
+      return { ok: false, message: `请填写茶池「${cleanText(tea.name, 20)}」成本（无成本请填 0）` };
     }
   }
 
@@ -6167,6 +6173,30 @@ exports.main = async (event = {}, context = {}) => {
         expenseYuan: patch.expenseYuan
       });
       return { ok: true, key, override: patch };
+    }
+    if (action === "syncWechatBills") {
+      const data = event.data && typeof event.data === "object" ? event.data : event;
+      const result = await syncWechatBills({
+        db,
+        dates: Array.isArray(data.dates) ? data.dates : [],
+        startDate: cleanText(data.startDate, 12),
+        endDate: cleanText(data.endDate, 12),
+        maxDays: Math.max(1, Math.min(20, Number(data.maxDays) || 12)),
+        skipSynced: data.skipSynced === true,
+        includeTradeBill: data.includeTradeBill !== false,
+        forceOverwriteManual: data.forceOverwriteManual === true,
+        dryRun: data.dryRun === true,
+        operator: "wechat_bill_sync"
+      });
+      await writeAdminAuditLog(caller, "syncWechatBills", {
+        startDate: cleanText(data.startDate, 12),
+        endDate: cleanText(data.endDate, 12),
+        syncedCount: (result.syncedDates || []).length,
+        matchedCount: result.matchedCount || 0,
+        updatedCount: result.updatedCount || 0,
+        dryRun: Boolean(data.dryRun)
+      });
+      return result;
     }
 
     return { ok: false, message: "未知后台操作" };

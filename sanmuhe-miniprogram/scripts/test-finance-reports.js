@@ -7,6 +7,11 @@ const {
   buildMonthlyReconciliationSummary,
   estimateSettlement
 } = require("../cloudfunctions/manageOperations/financeReports");
+const {
+  parseFundFlowBillCsv,
+  parseTradeBillCsv,
+  buildSettlementPatchesFromBills
+} = require("../cloudfunctions/manageOperations/wechatBillSync");
 
 // 1. 验证到账月份推算：9.28 + 2天 = 9.30（9月），9.29 + 2天 = 10.01（10月），快递 T+10
 {
@@ -442,6 +447,78 @@ const {
     assert.strictEqual(rep.members[0].memberNo, 1);
     assert.strictEqual(rep.summary.memberCount, 1);
     assert.strictEqual(rep.summary.totalTeaCost, 40);
+  }
+
+  // 12. 验证微信 APIv3 资金账单 + 交易账单解析、退款单号映射、手工覆盖保护
+  {
+    const fundCsv = [
+      "记账时间,微信支付业务单号,资金流水单号,业务名称,业务类型,收支类型,收支金额(元),账户结余(元),资金变更提交申请人,备注,业务凭证号",
+      "`2026-10-11 08:12:00,`4200002400111111111111111111,`F1001,`交易,`交易,`收入,`500.00,`1500.00,`system,`会员充值,`SMHR1001",
+      "`2026-10-11 08:12:00,`4200002400111111111111111111,`F1002,`交易,`扣除交易手续费,`支出,`2.70,`1497.30,`system,`手续费,`SMHR1001",
+      "`2026-10-11 12:00:00,`5030001111222233334444555566,`F1003,`退款,`退款,`支出,`386.00,`1111.30,`system,`全额退款,`RFD1001",
+      "`2026-10-11 12:00:00,`5030001111222233334444555566,`F1004,`退款,`退还交易手续费,`收入,`2.08,`1113.38,`system,`退手续费,`RFD1001",
+      "`2026-10-11 18:00:00,`W9999,`F1005,`提现,`提现,`支出,`1107.98,`5.40,`admin,`提现到基本户,`WD001",
+      "资金流水总笔数,收入笔数,收入金额,支出笔数,支出金额",
+      "`5,`2,`502.08,`3,`1496.68"
+    ].join("\n");
+    const tradeCsv = [
+      "交易时间,公众账号ID,商户号,特约商户号,设备号,微信订单号,商户订单号,用户标识,交易类型,交易状态,付款银行,货币种类,应结订单金额,代金券金额,微信退款单号,商户退款单号,退款金额,充值券退款金额,退款类型,退款状态,商品名称,商户数据包,手续费,费率,订单金额,申请退款金额,费率备注",
+      "`2026-10-11 12:00:00,`wx1,`mch1,`0,`,`4200002400222222222222222222,`SMH2002,`op1,`JSAPI,`REFUND,`OTHERS,`CNY,`0.00,`0.00,`5030001111222233334444555566,`RFD1001,`386.00,`0.00,`ORIGINAL,`SUCCESS,`礼盒,`,`-2.08,`0.54%,`0.00,`386.00,`"
+    ].join("\n");
+
+    const parsedFund = parseFundFlowBillCsv(fundCsv);
+    const parsedTrade = parseTradeBillCsv(tradeCsv);
+    assert.strictEqual(parsedFund.rows.length, 4);
+    assert.strictEqual(parsedFund.withdrawals.length, 1);
+    assert.strictEqual(parsedFund.withdrawals[0].amountYuan, 1107.98);
+    assert.strictEqual(parsedTrade.rows.length, 1);
+
+    const sysRecords = [
+      { kind: "income", overrideKey: "recharge:rc1", transactionId: "4200002400111111111111111111", orderNo: "SMHR1001", grossYuan: 500 },
+      { kind: "refund", overrideKey: "refund_order:ord2", transactionId: "4200002400222222222222222222", orderNo: "SMH2002", grossYuan: 386 }
+    ];
+    const plan = buildSettlementPatchesFromBills({
+      fundRows: parsedFund.rows,
+      tradeRows: parsedTrade.rows,
+      systemRecords: sysRecords,
+      existingOverrides: [{ key: "recharge:rc1", teaCostYuan: 0, updatedBy: "cost-backfill" }]
+    });
+    assert.strictEqual(plan.patches.length, 2);
+    const rcPatch = plan.patches.find((p) => p.key === "recharge:rc1");
+    assert.strictEqual(rcPatch.settlementDate, "2026-10-11");
+    assert.strictEqual(rcPatch.settlementMonth, "2026-10");
+    assert.strictEqual(rcPatch.feeYuan, 2.7);
+    assert.strictEqual(rcPatch.incomeYuan, 497.3);
+
+    const rfPatch = plan.patches.find((p) => p.key === "refund_order:ord2");
+    assert.strictEqual(rfPatch.settlementDate, "2026-10-11");
+    assert.strictEqual(rfPatch.feeYuan, -2.08);
+    assert.strictEqual(rfPatch.expenseYuan, 383.92);
+
+    // 验证管理员手工改过的到账日不会被自动覆盖
+    const planLocked = buildSettlementPatchesFromBills({
+      fundRows: parsedFund.rows,
+      tradeRows: parsedTrade.rows,
+      systemRecords: sysRecords,
+      existingOverrides: [{ key: "recharge:rc1", settlementDate: "2026-10-15", updatedBy: "admin_user" }]
+    });
+    assert.strictEqual(planLocked.skippedManual.length, 1);
+    assert.strictEqual(planLocked.patches.length, 1);
+
+    // 验证资金账单退款为单行净额（无独立手续费行）时不重复扣除退还手续费
+    const netRefundFundCsv = [
+      "记账时间,微信支付业务单号,资金流水单号,业务名称,业务类型,收支类型,收支金额(元),账户结余(元),资金变更提交申请人,备注,业务凭证号",
+      "`2026-09-25 14:00:00,`5030001111222233334444555566,`F2001,`退款,`退款,`支出,`383.92,`1113.38,`system,`净退,`RFD1001"
+    ].join("\n");
+    const planNetRefund = buildSettlementPatchesFromBills({
+      fundRows: parseFundFlowBillCsv(netRefundFundCsv).rows,
+      tradeRows: parsedTrade.rows,
+      systemRecords: sysRecords,
+      existingOverrides: []
+    });
+    assert.strictEqual(planNetRefund.patches.length, 1);
+    assert.strictEqual(planNetRefund.patches[0].expenseYuan, 383.92);
+    assert.strictEqual(planNetRefund.patches[0].feeYuan, -2.08);
   }
 
   console.log("finance, analytics & wechat-bill reconcile regression: ok");

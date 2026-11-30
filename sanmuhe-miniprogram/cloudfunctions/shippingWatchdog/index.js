@@ -18,6 +18,7 @@ const cloud = require("wx-server-sdk");
 const { hydrateEnv } = require("./secrets");
 const https = require("https");
 const { remindPendingShipments } = require("./pendingShippingReminder");
+const { syncWechatBills, runDailyWechatBillSyncIfDue } = require("./wechatBillSync");
 const {
   resolveAccessToken,
   uploadVirtualShipping,
@@ -310,6 +311,19 @@ async function checkAccessToken(report) {
 
 exports.main = async (event = {}) => {
   await hydrateEnv(cloud);
+  if (event && event.action === "syncWechatBills") {
+    return syncWechatBills({
+      db,
+      dates: Array.isArray(event.dates) ? event.dates : [],
+      startDate: String(event.startDate || "").trim().slice(0, 12),
+      endDate: String(event.endDate || "").trim().slice(0, 12),
+      maxDays: Math.max(1, Math.min(20, Number(event.maxDays) || 12)),
+      skipSynced: event.skipSynced === true,
+      includeTradeBill: event.includeTradeBill !== false,
+      forceOverwriteManual: event.forceOverwriteManual === true,
+      dryRun: event.dryRun === true
+    });
+  }
   await ensureStateCollection();
   const report = {
     processed: 0,
@@ -393,6 +407,14 @@ exports.main = async (event = {}) => {
   } catch (error) {
     report.failed += 1;
     report.alerts.push(`保存扫描游标失败：${String(error.message || error).slice(0, 160)}`);
+  }
+
+  // 每日 10:30 后自动拉取近 3 天微信资金账单与交易账单，回填真实到账日与手续费（每天仅触发 1 次）
+  try {
+    report.wechatBillSync = await runDailyWechatBillSyncIfDue({ db });
+  } catch (error) {
+    report.wechatBillSync = { ok: false, error: String((error && error.message) || error).slice(0, 160) };
+    console.error("[shippingWatchdog] wechat bill sync failed:", report.wechatBillSync.error);
   }
 
   // 有失败告警（每单最多一次/每 3 次失败）

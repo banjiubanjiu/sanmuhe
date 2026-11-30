@@ -413,7 +413,7 @@ const emptyGiftBoxForm = () => ({
   category: "礼盒",
   priceMode: "per_brew",
   boxFeeYuan: "18",
-  boxCostYuan: "",
+  boxCostYuan: "0",
   selectionMode: "double",
   minTypes: 2,
   maxTypes: 2,
@@ -449,7 +449,7 @@ function openGiftBoxEditor(plan) {
       category: plan.category || "礼盒",
       priceMode: plan.priceMode || "per_brew",
       boxFeeYuan: plan.boxFeeFen ? String(plan.boxFeeFen / 100) : "0",
-      boxCostYuan: plan.boxCostFen !== undefined && plan.boxCostFen !== null ? String(plan.boxCostFen / 100) : "",
+      boxCostYuan: plan.boxCostFen !== undefined && plan.boxCostFen !== null ? String(plan.boxCostFen / 100) : "0",
       selectionMode: selection.mode || "double",
       minTypes: Number(selection.minTypes) || (selection.mode === "double" ? 2 : 1),
       maxTypes: Number(selection.maxTypes) || (selection.mode === "double" ? 2 : 1),
@@ -463,7 +463,7 @@ function openGiftBoxEditor(plan) {
         teaId: t.teaId || "",
         name: t.name || "",
         priceYuan: t.priceFen ? String(t.priceFen / 100) : "",
-        teaCostYuan: t.teaCostFen !== undefined && t.teaCostFen !== null ? String(t.teaCostFen / 100) : ""
+        teaCostYuan: t.teaCostFen !== undefined && t.teaCostFen !== null ? String(t.teaCostFen / 100) : "0"
       }))
     });
   } else {
@@ -477,7 +477,7 @@ function closeGiftBoxEditor() {
 }
 
 function addGiftPoolRow() {
-  giftBoxForm.pool.push({ teaId: "", name: "", priceYuan: "", teaCostYuan: "" });
+  giftBoxForm.pool.push({ teaId: "", name: "", priceYuan: "", teaCostYuan: "0" });
 }
 
 function removeGiftPoolRow(index) {
@@ -502,14 +502,25 @@ async function saveGiftBoxPlanForm() {
     showToast("请填写礼盒名称");
     return;
   }
+  const boxCostRaw = giftBoxForm.boxCostYuan;
+  const boxCostNum = Number(boxCostRaw);
+  if (boxCostRaw === "" || boxCostRaw === null || boxCostRaw === undefined || !Number.isFinite(boxCostNum) || boxCostNum < 0) {
+    showToast("请填写礼盒包材成本（无成本请填 0）");
+    return;
+  }
   const generatedTeaIdPrefix = `gift-tea-${Date.now().toString(36)}`;
+  for (const t of giftBoxForm.pool) {
+    const teaCostNum = Number(t.teaCostYuan);
+    if (t.teaCostYuan === "" || t.teaCostYuan === null || t.teaCostYuan === undefined || !Number.isFinite(teaCostNum) || teaCostNum < 0) {
+      showToast(`请填写茶池「${String(t.name || "未命名").trim()}」成本（无成本请填 0）`);
+      return;
+    }
+  }
   const pool = giftBoxForm.pool.map((t, index) => ({
     teaId: String(t.teaId || `${generatedTeaIdPrefix}-${index + 1}`).trim(),
     name: String(t.name || "").trim(),
     priceFen: Math.round((Number(t.priceYuan) || 0) * 100),
-    teaCostFen: t.teaCostYuan !== "" && t.teaCostYuan !== null && t.teaCostYuan !== undefined
-      ? Math.max(0, Math.round((Number(t.teaCostYuan) || 0) * 100))
-      : null
+    teaCostFen: Math.max(0, Math.round((Number(t.teaCostYuan) || 0) * 100))
   }));
   if (!pool.length || pool.some((t) => !t.name || t.priceFen <= 0)) {
     showToast("茶池至少一款，且每款需有名称与价格");
@@ -527,9 +538,7 @@ async function saveGiftBoxPlanForm() {
         category: giftBoxForm.category || "礼盒",
         priceMode: giftBoxForm.priceMode,
         boxFeeFen: Math.round((Number(giftBoxForm.boxFeeYuan) || 0) * 100),
-        boxCostFen: giftBoxForm.boxCostYuan !== "" && giftBoxForm.boxCostYuan !== null && giftBoxForm.boxCostYuan !== undefined
-          ? Math.max(0, Math.round((Number(giftBoxForm.boxCostYuan) || 0) * 100))
-          : null,
+        boxCostFen: Math.max(0, Math.round(boxCostNum * 100)),
         selection: {
           mode: giftBoxForm.selectionMode,
           minTypes: Math.max(1, Number(giftBoxForm.minTypes) || 1),
@@ -861,6 +870,8 @@ const emptyCatalogSpec = () => ({
   label: "",
   weight: "",
   price: 0,
+  teaCostYuan: 0,
+  boxCostYuan: 0,
   stock: 0
 });
 
@@ -872,6 +883,8 @@ const emptyCatalog = () => ({
   /** simple | fixed_giftbox；自选礼盒单独来自 gift_box_plans */
   productType: "simple",
   price: 0,
+  teaCostYuan: 0,
+  boxCostYuan: 0,
   unit: "",
   stock: 0,
   capacity: "",
@@ -2965,6 +2978,62 @@ function displayCatalogPrice(item) {
   return "-";
 }
 
+function parseRequiredCostYuan(value, label) {
+  if (value === "" || value === null || value === undefined) {
+    throw new Error(`请填写${label}（无成本请填 0）`);
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`${label}必须为不小于 0 的数字`);
+  }
+  return Math.max(0, Math.round(num * 100) / 100);
+}
+
+function formatCostRange(values) {
+  const nums = (values || []).map((v) => Math.max(0, Number(v) || 0));
+  if (!nums.length) return "¥0.00";
+  const minVal = Math.min(...nums);
+  const maxVal = Math.max(...nums);
+  return minVal === maxVal ? `¥${money(minVal)}` : `¥${money(minVal)} ~ ¥${money(maxVal)}`;
+}
+
+function displayCatalogCost(item) {
+  if (!item) return "-";
+  if (isGiftBoxCatalogRow(item)) {
+    const boxCost = item.boxCostFen !== undefined && item.boxCostFen !== null ? Math.max(0, Number(item.boxCostFen) || 0) / 100 : 0;
+    const poolCosts = (item.pool || []).map((t) => (t && t.teaCostFen !== undefined && t.teaCostFen !== null ? Math.max(0, Number(t.teaCostFen) || 0) / 100 : 0));
+    if (!poolCosts.length) return `盒 ¥${money(boxCost)}`;
+    return `盒 ¥${money(boxCost)} / 茶 ${formatCostRange(poolCosts)}`;
+  }
+  if (isDrinksCollection()) {
+    const teaCost = item.teaCostYuan !== undefined && item.teaCostYuan !== null && item.teaCostYuan !== ""
+      ? Math.max(0, Number(item.teaCostYuan) || 0)
+      : 0;
+    return `¥${money(teaCost)}`;
+  }
+  const fallbackTea = item.teaCostYuan !== undefined && item.teaCostYuan !== null && item.teaCostYuan !== ""
+    ? Math.max(0, Number(item.teaCostYuan) || 0)
+    : 0;
+  const fallbackBox = item.boxCostYuan !== undefined && item.boxCostYuan !== null && item.boxCostYuan !== ""
+    ? Math.max(0, Number(item.boxCostYuan) || 0)
+    : 0;
+  const specs = Array.isArray(item.specs) && item.specs.length ? item.specs : [{ teaCostYuan: fallbackTea, boxCostYuan: fallbackBox }];
+  const teaCosts = specs.map((s) => (
+    s && s.teaCostYuan !== undefined && s.teaCostYuan !== null && s.teaCostYuan !== ""
+      ? Math.max(0, Number(s.teaCostYuan) || 0)
+      : fallbackTea
+  ));
+  if (catalogProductType(item) === "fixed_giftbox") {
+    const boxCosts = specs.map((s) => (
+      s && s.boxCostYuan !== undefined && s.boxCostYuan !== null && s.boxCostYuan !== ""
+        ? Math.max(0, Number(s.boxCostYuan) || 0)
+        : fallbackBox
+    ));
+    return `茶 ${formatCostRange(teaCosts)} / 盒 ${formatCostRange(boxCosts)}`;
+  }
+  return formatCostRange(teaCosts);
+}
+
 function displayCatalogMeta(item) {
   if (!item) return "-";
   if (isGiftBoxCatalogRow(item)) {
@@ -4032,6 +4101,7 @@ const financeState = reactive({
   cashbookOpeningBalance: "0",
   cashbookOpeningSource: "zero",
   cashbookOpeningSaving: false,
+  syncingBills: false,
   cashbookKeyword: "",
   cashbookFilter: "all",
   cashbookReport: null,
@@ -4452,6 +4522,70 @@ async function applyBillReconcilePatches() {
     showToast(error.message || "批量回填失败");
   } finally {
     billReconcileModal.applying = false;
+  }
+}
+
+async function syncWechatBillsRange() {
+  if (financeState.syncingBills) return;
+  const startRaw = financeState.subTab === "members" ? financeState.memberStartDate : financeState.cashbookStartDate;
+  const endRaw = financeState.subTab === "members" ? financeState.memberEndDate : financeState.cashbookEndDate;
+  const toYmd = (ms) => {
+    const d = new Date(ms + 8 * 3600000);
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+  };
+  const yesterday = toYmd(Date.now() - 86400000);
+  const oldest = toYmd(Date.now() - 89 * 86400000);
+  const effectiveStart = startRaw && startRaw > oldest ? startRaw : oldest;
+  const effectiveEnd = endRaw && endRaw < yesterday ? endRaw : yesterday;
+  if (!effectiveStart || !effectiveEnd || effectiveStart > effectiveEnd) {
+    showToast(`所选日期无已生成账单（微信仅提供 ${oldest} 至 ${yesterday} 的账单）`);
+    return;
+  }
+
+  const allDates = [];
+  const startMs = Date.parse(`${effectiveStart}T00:00:00Z`);
+  const endMs = Date.parse(`${effectiveEnd}T00:00:00Z`);
+  for (let cur = startMs; cur <= endMs && allDates.length < 90; cur += 86400000) {
+    const d = new Date(cur);
+    allDates.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`);
+  }
+  const chunks = [];
+  for (let i = 0; i < allDates.length; i += 10) {
+    chunks.push(allDates.slice(i, i + 10));
+  }
+
+  financeState.syncingBills = true;
+  let totalSynced = 0;
+  let totalMatched = 0;
+  let totalUpdated = 0;
+  const errList = [];
+  try {
+    for (const dates of chunks) {
+      const res = await callFunction("manageOperations", {
+        action: "syncWechatBills",
+        dates,
+        maxDays: dates.length,
+        skipSynced: false,
+        includeTradeBill: true
+      });
+      totalSynced += (res.syncedDates || []).length;
+      totalMatched += Number(res.matchedCount) || 0;
+      totalUpdated += Number(res.updatedCount) || 0;
+      if (Array.isArray(res.errors) && res.errors.length) {
+        errList.push(...res.errors);
+      }
+    }
+    if (financeState.subTab === "members") {
+      await loadMemberFinanceReport();
+    } else {
+      await loadWechatCashbookReport({ useStoredOpening: true });
+    }
+    const baseMsg = `已同步 ${totalSynced} 天微信账单，匹配 ${totalMatched} 笔、更新 ${totalUpdated} 笔真实到账日/手续费`;
+    showToast(errList.length ? `${baseMsg}（${errList.length} 项提示）` : baseMsg);
+  } catch (error) {
+    showToast(error.message || "同步微信账单失败");
+  } finally {
+    financeState.syncingBills = false;
   }
 }
 
@@ -5053,8 +5187,24 @@ function editCatalog(item) {
   }
   state.selectedCatalogId = item.id;
   state.catalogDrawerOpen = true;
-  const specs = normalizeCatalogSpecs(item.specs);
+  const fallbackTeaCost = item.teaCostYuan !== undefined && item.teaCostYuan !== null && item.teaCostYuan !== ""
+    ? Math.max(0, Number(item.teaCostYuan) || 0)
+    : 0;
+  const fallbackBoxCost = item.boxCostYuan !== undefined && item.boxCostYuan !== null && item.boxCostYuan !== ""
+    ? Math.max(0, Number(item.boxCostYuan) || 0)
+    : 0;
+  const specs = normalizeCatalogSpecs(item.specs).map((spec) => ({
+    ...spec,
+    teaCostYuan: spec.teaCostYuan !== undefined && spec.teaCostYuan !== null && spec.teaCostYuan !== ""
+      ? spec.teaCostYuan
+      : fallbackTeaCost,
+    boxCostYuan: spec.boxCostYuan !== undefined && spec.boxCostYuan !== null && spec.boxCostYuan !== ""
+      ? spec.boxCostYuan
+      : fallbackBoxCost
+  }));
   Object.assign(forms.catalog, emptyCatalog(), item, {
+    teaCostYuan: fallbackTeaCost,
+    boxCostYuan: fallbackBoxCost,
     productType: isTeaProductsCollection() ? catalogProductType(item) : "simple",
     specs: isTeaProductsCollection()
       ? (specs.length
@@ -5063,6 +5213,8 @@ function editCatalog(item) {
           label: String(item.unit || "").trim() || "默认规格",
           weight: "",
           price: Math.max(0, Number(item.price) || 0),
+          teaCostYuan: fallbackTeaCost,
+          boxCostYuan: fallbackBoxCost,
           stock: Math.max(0, Number(item.stock) || 0)
         }])
       : [],
@@ -5108,6 +5260,17 @@ async function saveCatalog() {
       if (!["simple", "fixed_giftbox"].includes(forms.catalog.productType)) {
         throw new Error("商品类型不正确");
       }
+      const rawSpecs = (Array.isArray(forms.catalog.specs) ? forms.catalog.specs : []).filter(
+        (spec) => spec && String(spec.label || spec.unit || "").trim()
+      );
+      if (!rawSpecs.length) throw new Error("请至少填写 1 个销售规格");
+      for (const rawSpec of rawSpecs) {
+        const specLabel = String(rawSpec.label || rawSpec.unit || "").trim();
+        parseRequiredCostYuan(rawSpec.teaCostYuan, `规格「${specLabel}」茶叶成本`);
+        if (forms.catalog.productType === "fixed_giftbox") {
+          parseRequiredCostYuan(rawSpec.boxCostYuan, `规格「${specLabel}」礼盒成本`);
+        }
+      }
       const specs = normalizeCatalogSpecs(forms.catalog.specs);
       if (!specs.length) throw new Error("请至少填写 1 个销售规格");
       for (const spec of specs) {
@@ -5115,6 +5278,8 @@ async function saveCatalog() {
         if (spec.stock < 0) throw new Error("规格库存不能为负数");
       }
       forms.catalog.specs = specs;
+      forms.catalog.teaCostYuan = specs[0].teaCostYuan ?? 0;
+      forms.catalog.boxCostYuan = forms.catalog.productType === "fixed_giftbox" ? (specs[0].boxCostYuan ?? 0) : 0;
       syncCatalogPriceFromSpecs();
       syncCatalogStockFromSpecs();
       forms.catalog.year = String(forms.catalog.year || "").trim();
@@ -5131,6 +5296,7 @@ async function saveCatalog() {
       forms.catalog.groupName = String(forms.catalog.groupName || "").trim();
       // 茶品价格可单独设置：>0 覆盖档位价；0/空 = 跟随档位价
       forms.catalog.price = Math.max(0, Number(forms.catalog.price) || 0);
+      forms.catalog.teaCostYuan = parseRequiredCostYuan(forms.catalog.teaCostYuan, "茶叶成本");
       forms.catalog.stock = 0;
       delete forms.catalog.teaGroups;
     }
@@ -7874,6 +8040,7 @@ onBeforeUnmount(() => {
                     <th v-if="isTeaProductsCollection()" scope="col">商品类型</th>
                     <th scope="col">{{ catalogTableCols.category }}</th>
                     <th scope="col">{{ catalogTableCols.price }}</th>
+                    <th v-if="isTeaProductsCollection() || isDrinksCollection()" scope="col">成本</th>
                     <th scope="col">{{ catalogTableCols.meta }}</th>
                     <th scope="col">{{ catalogTableCols.stock }}</th>
                     <th scope="col">状态</th>
@@ -7907,6 +8074,7 @@ onBeforeUnmount(() => {
                     <td v-if="isTeaProductsCollection()"><span :class="['product-type-pill', catalogProductType(item)]">{{ catalogProductTypeLabel(item) }}</span></td>
                     <td>{{ displayCatalogCategory(item) }}</td>
                     <td>{{ displayCatalogPrice(item) }}</td>
+                    <td v-if="isTeaProductsCollection() || isDrinksCollection()">{{ displayCatalogCost(item) }}</td>
                     <td>{{ displayCatalogMeta(item) }}</td>
                     <td>{{ displayInventory(item) }}</td>
                     <td>
@@ -7946,7 +8114,7 @@ onBeforeUnmount(() => {
               </div>
               <p class="editor-hint">
                 {{ isDrinksCollection()
-                  ? "标 * 为必填：茶品名称、所属档位、主图。价格留空跟随档位价。"
+                  ? "标 * 为必填：茶品名称、所属档位、茶叶成本、主图。价格留空跟随档位价。"
                   : isTeaProductsCollection()
                     ? "标 * 为必填：名称、类别、上架状态、销售规格（名/售价/库存）、主图。产地·年份·口感可空。"
                     : "填写前台展示与履约所需信息后保存。" }}
@@ -8029,15 +8197,15 @@ onBeforeUnmount(() => {
                       <strong>销售规格 <em class="req" aria-label="必填">*</em></strong>
                       <button type="button" class="ghost-button small" @click="addCatalogSpec">＋ 添加规格</button>
                     </div>
-                    <p class="specs-editor-hint">至少 1 条。规格名 / 售价 / 库存为必填；净含量选填。每个规格独立库存，首条为列表展示价。</p>
+                    <p class="specs-editor-hint">至少 1 条。规格名 / 售价 / 成本 / 库存为必填；净含量选填。每个规格独立库存，首条为列表展示价。</p>
                     <table class="specs-table">
                       <thead>
                         <tr>
                           <th>规格名 <em class="req">*</em></th>
                           <th>净含量</th>
                           <th>售价 <em class="req">*</em></th>
-                          <th>茶叶成本</th>
-                          <th v-if="forms.catalog.productType === 'fixed_giftbox'">礼盒成本</th>
+                          <th>茶叶成本 <em class="req">*</em></th>
+                          <th v-if="forms.catalog.productType === 'fixed_giftbox'">礼盒成本 <em class="req">*</em></th>
                           <th>库存 <em class="req">*</em></th>
                           <th></th>
                         </tr>
@@ -8047,8 +8215,8 @@ onBeforeUnmount(() => {
                           <td><input v-model="spec.label" placeholder="一泡 / 50g" required @change="syncCatalogPriceFromSpecs"></td>
                           <td><input v-model="spec.weight" placeholder="5g"></td>
                           <td><input v-model.number="spec.price" type="number" min="0" step="0.01" required @change="syncCatalogPriceFromSpecs"></td>
-                          <td><input v-model="spec.teaCostYuan" type="number" min="0" step="0.01" placeholder="选填"></td>
-                          <td v-if="forms.catalog.productType === 'fixed_giftbox'"><input v-model="spec.boxCostYuan" type="number" min="0" step="0.01" placeholder="选填"></td>
+                          <td><input v-model="spec.teaCostYuan" type="number" min="0" step="0.01" placeholder="必填，如 0" required></td>
+                          <td v-if="forms.catalog.productType === 'fixed_giftbox'"><input v-model="spec.boxCostYuan" type="number" min="0" step="0.01" placeholder="必填，如 0" required></td>
                           <td><input v-model.number="spec.stock" type="number" min="0" step="1" required @change="syncCatalogStockFromSpecs"></td>
                           <td>
                             <button v-if="forms.catalog.specs.length > 1" type="button" class="ghost-button small danger-text" @click="removeCatalogSpec(index)">删</button>
@@ -8122,8 +8290,8 @@ onBeforeUnmount(() => {
                     <input v-model.number="forms.catalog.price" type="number" min="0" step="0.01" placeholder="留空跟随档位价">
                   </label>
                   <label>
-                    <span>茶叶成本（元，财务报表用）</span>
-                    <input v-model="forms.catalog.teaCostYuan" type="number" min="0" step="0.01" placeholder="选填，如 8">
+                    <span>茶叶成本（元，财务报表用） <em class="req" aria-label="必填">*</em></span>
+                    <input v-model="forms.catalog.teaCostYuan" type="number" min="0" step="0.01" placeholder="必填，无则填 0" required>
                   </label>
                   <p class="wide specs-editor-hint">
                     价格留空时自动用档位价（¥{{ drinkTierPrice }}）；填了则本茶款单独计价。
@@ -8430,7 +8598,7 @@ onBeforeUnmount(() => {
                   </select>
                 </label>
                 <label v-if="giftBoxForm.priceMode === 'per_brew'" class="wide"><span>包装费（元）</span><input v-model="giftBoxForm.boxFeeYuan" type="number" min="0" step="0.01"></label>
-                <label class="wide"><span>礼盒包材成本（元，财务报表用）</span><input v-model="giftBoxForm.boxCostYuan" type="number" min="0" step="0.01" placeholder="选填，如 18"></label>
+                <label class="wide"><span>礼盒包材成本（元，财务报表用） <em class="req">*</em></span><input v-model="giftBoxForm.boxCostYuan" type="number" min="0" step="0.01" placeholder="必填，无则填 0" required></label>
                 <label class="wide"><span>选择模式</span>
                   <select v-model="giftBoxForm.selectionMode">
                     <option value="single">单选（选 1 款）</option>
@@ -8455,7 +8623,7 @@ onBeforeUnmount(() => {
                 <div v-for="(row, index) in giftBoxForm.pool" :key="index" class="giftbox-pool-row">
                   <input v-model="row.name" placeholder="茶名（如：红茶）">
                   <input v-model="row.priceYuan" type="number" min="0" step="0.01" :placeholder="giftBoxForm.priceMode === 'whole_box' ? '整盒价(元)' : '每泡价(元)'">
-                  <input v-model="row.teaCostYuan" type="number" min="0" step="0.01" :placeholder="giftBoxForm.priceMode === 'whole_box' ? '茶成本(元)' : '每泡成本(元)'">
+                  <input v-model="row.teaCostYuan" type="number" min="0" step="0.01" :placeholder="giftBoxForm.priceMode === 'whole_box' ? '茶成本*(元)' : '每泡成本*(元)'" required>
                   <button class="ghost-button small danger-text" type="button" @click="removeGiftPoolRow(index)">×</button>
                 </div>
               </div>
@@ -9261,7 +9429,10 @@ onBeforeUnmount(() => {
                   <option value="missing_cost">仅看待补成本</option>
                 </select>
                 <input v-model="financeState.cashbookKeyword" class="line-input finance-search" placeholder="搜单号 / 微信单号 / 客户 / 产品">
-                <button type="button" class="secondary-action small" @click="openBillReconcileModal">导入微信账单对账</button>
+                <button type="button" class="primary-action small" :disabled="financeState.syncingBills" @click="syncWechatBillsRange">
+                  {{ financeState.syncingBills ? '同步中…' : '自动同步微信账单' }}
+                </button>
+                <button type="button" class="secondary-action small" @click="openBillReconcileModal">导入账单 CSV</button>
               </div>
             </div>
 
