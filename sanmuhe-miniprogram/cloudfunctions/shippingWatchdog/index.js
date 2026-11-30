@@ -6,7 +6,9 @@
  * 获取失败，上传静默失败（10060001 支付单不存在），会员充值/预约/快递订单的资金
  * 长期冻结在微信侧。本函数兜底：
  *   1) 定时扫描所有「已支付但 wxShippingUploaded != true」的订单/充值/预约，自动补传；
- *   2) 上传通道故障（拿不到 access_token）或某单连续失败时，企业微信告警。
+ *   2) 仅在扫描到待补传记录（或显式 forceTokenCheck）时才换取 access_token，
+ *      避免无漏单时反复调用微信凭据接口触发安全提醒；拿不到 token 或某单连续失败时企业微信告警；
+ *   3) 已付款快递订单满 48 小时仍待发货，提醒店员，每单每 24 小时最多一次。
  *
  * 部署（带密钥，勿用仓库 cloudbaserc 裸 deploy）：
  *   tcb fn deploy shippingWatchdog --force -e <env> --config-file <含 WX_MP_* 的配置>
@@ -15,7 +17,9 @@
 const cloud = require("wx-server-sdk");
 const { hydrateEnv } = require("./secrets");
 const https = require("https");
+const { remindPendingShipments } = require("./pendingShippingReminder");
 const {
+  resolveAccessToken,
   uploadVirtualShipping,
   uploadExpressShipping,
   uploadPickupOrOnsiteShipping,
@@ -34,7 +38,7 @@ const ALERT_EVERY = 3;
 /** 通道故障（token 拿不到）的最小告警间隔（毫秒） */
 const TOKEN_ALERT_MIN_GAP = 30 * 60 * 1000;
 
-function sendWecom(text) {
+function sendWecom(text, prefix = "[禾煦·发货看门狗] ") {
   // hydrateEnv 在 main 运行后才注入密钥，因此必须在发送时读取。
   const webhook = String(process.env.WECOM_ORDER_WEBHOOK || "").trim();
   if (!webhook) {
@@ -50,7 +54,7 @@ function sendWecom(text) {
       }
       const body = JSON.stringify({
         msgtype: "text",
-        text: { content: `[禾煦·发货看门狗] ${text}` }
+        text: { content: `${prefix}${text}` }
       });
       const req = https.request(
         {
@@ -65,6 +69,7 @@ function sendWecom(text) {
         (res) => {
           let raw = "";
           res.setEncoding("utf8");
+          res.on("error", () => resolve(false));
           res.on("data", (chunk) => { raw += chunk; });
           res.on("end", () => {
             try {
@@ -140,6 +145,23 @@ const SCAN_SOURCES = [
     })
   }
 ];
+
+function isRowUploadable(col, row) {
+  if (!row || row.wxShippingSkip === true) {
+    return false;
+  }
+  if (col === "recharge_orders" || col === "reservations") {
+    return true;
+  }
+  const method = String(row.deliveryMethod || "");
+  if (method === "pickup" || method === "onsite") {
+    return true;
+  }
+  if (method === "shipping") {
+    return row.status === "已发货" && Boolean(row.trackingNo);
+  }
+  return false;
+}
 
 async function ensureStateCollection() {
   try {
@@ -240,7 +262,53 @@ async function handleRow(col, row, report) {
   }
 }
 
-exports.main = async () => {
+async function checkAccessToken(report) {
+  report.tokenChecked = true;
+  let tokenOk = false;
+  try {
+    const token = await resolveAccessToken(cloud);
+    tokenOk = Boolean(token);
+  } catch (error) {
+    tokenOk = false;
+  }
+  if (tokenOk) {
+    return true;
+  }
+
+  // 通道故障：查上次告警时间，做频率抑制
+  let shouldAlert = true;
+  try {
+    const stateDoc = await db.collection("watchdog_state").doc("token_alert").get();
+    const last = stateDoc.data && stateDoc.data.at;
+    if (last) {
+      const lastMs =
+        last instanceof Date ? last.getTime() : last.$date ? Number(last.$date.$numberLong) : 0;
+      shouldAlert = Date.now() - lastMs > TOKEN_ALERT_MIN_GAP;
+    }
+  } catch (error) {
+    shouldAlert = true;
+  }
+  if (shouldAlert) {
+    const delivered = await sendWecom(
+      "发货信息上传通道故障：无法获取 access_token（WX_MP_APPSECRET 可能被部署冲掉）。资金结算将延迟，请检查云函数环境变量并立即修复。"
+    );
+    report.alertDelivered = delivered;
+    // 只有告警真正送达才记录抑制时间；无效 webhook 不能吞掉后续重试。
+    if (delivered) {
+      try {
+        await db.collection("watchdog_state").doc("token_alert").set({
+          data: { at: timestamp() }
+        });
+      } catch (error) {
+        report.failed += 1;
+        report.alerts.push(`记录 token 告警状态失败：${String(error.message || error).slice(0, 160)}`);
+      }
+    }
+  }
+  return false;
+}
+
+exports.main = async (event = {}) => {
   await hydrateEnv(cloud);
   await ensureStateCollection();
   const report = {
@@ -250,57 +318,32 @@ exports.main = async () => {
     failed: 0,
     skipped: 0,
     queryFailures: 0,
+    tokenChecked: false,
     alertDelivered: null,
     alerts: []
   };
 
-  // 通道自检：先验证能否拿到 access_token（WX_MP_APPSECRET 是否被部署冲掉）
-  let tokenOk = false;
+  // 店员漏录发货提醒独立于微信上传通道；token 故障时也应照常提醒。
   try {
-    const { resolveAccessToken } = require("./wechatShipping");
-    const token = await resolveAccessToken(cloud);
-    tokenOk = Boolean(token);
+    report.shippingReminders = await remindPendingShipments({
+      db, send: (message) => sendWecom(message, "[禾煦·待发货提醒] ")
+    });
+    report.failed += report.shippingReminders.failed;
   } catch (error) {
-    tokenOk = false;
+    report.failed += 1;
+    report.queryFailures += 1;
+    report.alerts.push("待发货提醒处理失败，请检查定时任务日志和订单数据库。");
+    console.error("[shippingWatchdog] pending shipping reminder failed");
   }
 
-  if (!tokenOk) {
-    // 通道故障：查上次告警时间，做频率抑制
-    let shouldAlert = true;
-    try {
-      const stateDoc = await db.collection("watchdog_state").doc("token_alert").get();
-      const last = stateDoc.data && stateDoc.data.at;
-      if (last) {
-        const lastMs =
-          last instanceof Date ? last.getTime() : last.$date ? Number(last.$date.$numberLong) : 0;
-        shouldAlert = Date.now() - lastMs > TOKEN_ALERT_MIN_GAP;
-      }
-    } catch (error) {
-      shouldAlert = true;
-    }
-    if (shouldAlert) {
-      const delivered = await sendWecom(
-        "发货信息上传通道故障：无法获取 access_token（WX_MP_APPSECRET 可能被部署冲掉）。资金结算将延迟，请检查云函数环境变量并立即修复。"
-      );
-      report.alertDelivered = delivered;
-      // 只有告警真正送达才记录抑制时间；无效 webhook 不能吞掉后续重试。
-      if (delivered) {
-        try {
-          await db.collection("watchdog_state").doc("token_alert").set({
-            data: { at: timestamp() }
-          });
-        } catch (error) {
-          report.failed += 1;
-          report.alerts.push(`记录 token 告警状态失败：${String(error.message || error).slice(0, 160)}`);
-        }
-      }
-    }
-    return { ok: false, reason: "token_unavailable", report };
-  }
-
+  // 先扫描待补传记录；无待补传单时不调用微信 access_token，避免闲时反复换凭据触发微信安全提醒。
   const cursors = await loadScanCursors();
+  const batches = [];
+  let hasUploadableRows = false;
+  let plannedCount = 0;
+
   for (const source of SCAN_SOURCES) {
-    if (report.processed >= RUN_LIMIT) break;
+    if (plannedCount >= RUN_LIMIT) break;
     let page;
     try {
       page = await querySource(source, cursors[source.key] || "");
@@ -313,25 +356,43 @@ exports.main = async () => {
       continue;
     }
 
-    const rows = page.rows;
-    for (const row of rows) {
+    const remaining = RUN_LIMIT - plannedCount;
+    const rows = page.rows.slice(0, remaining);
+    plannedCount += rows.length;
+    if (!hasUploadableRows && rows.some((row) => isRowUploadable(source.col, row))) {
+      hasUploadableRows = true;
+    }
+    batches.push({ source, rows, nextCursor: page.nextCursor });
+  }
+
+  // 仅在存在待补传单或显式要求自检时才获取 access_token
+  const forceTokenCheck = Boolean(event && event.forceTokenCheck === true);
+  if (hasUploadableRows || forceTokenCheck) {
+    const tokenOk = await checkAccessToken(report);
+    if (!tokenOk) {
+      return { ok: false, reason: "token_unavailable", report };
+    }
+  }
+
+  for (const batch of batches) {
+    for (const row of batch.rows) {
       if (report.processed >= RUN_LIMIT) break;
       report.processed += 1;
       try {
-        await handleRow(source.col, row, report);
+        await handleRow(batch.source.col, row, report);
       } catch (error) {
         report.failed += 1;
-        report.alerts.push(`单号 ${row.orderNo || row._id}（${source.key}）处理异常：${String((error && error.message) || error).slice(0, 200)}`);
+        report.alerts.push(`单号 ${row.orderNo || row._id}（${batch.source.key}）处理异常：${String((error && error.message) || error).slice(0, 200)}`);
       }
     }
-    cursors[source.key] = page.nextCursor;
+    cursors[batch.source.key] = batch.nextCursor;
   }
 
   try {
     await saveScanCursors(cursors);
   } catch (error) {
     report.failed += 1;
-    report.alerts.push(`保存扫描游标失败：${String((error && error.message) || error).slice(0, 160)}`);
+    report.alerts.push(`保存扫描游标失败：${String(error.message || error).slice(0, 160)}`);
   }
 
   // 有失败告警（每单最多一次/每 3 次失败）
