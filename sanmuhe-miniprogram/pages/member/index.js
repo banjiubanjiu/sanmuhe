@@ -51,13 +51,6 @@ const emptyWallet = {
   balanceFen: 0
 };
 
-const highlights = [
-  { title: "储值礼遇", desc: "充 500 送 100", icon: "/assets/icons/profile-wallet.png" },
-  { title: "进阶礼遇", desc: "充 1000 送 250", icon: "/assets/icons/profile-star.png" },
-  { title: "余额支付", desc: "到账即可用", icon: "/assets/icons/profile-coupon.png" },
-  { title: "本金赠送分记", desc: "账目清晰可查", icon: "/assets/icons/profile-calendar.png" }
-];
-
 const level = {
   current: "雅客会员",
   next: "臻享会员",
@@ -78,14 +71,6 @@ function buildLevel(memberInfo = {}) {
   };
 }
 
-/** 会员储值权益以门店公示为准 */
-const benefitDetails = [
-  { title: "充 500 送 100", desc: "充值 500 元，赠送 100 元，到账 600 元", icon: "/assets/icons/profile-wallet.png" },
-  { title: "充 1000 送 250", desc: "充值 1000 元，赠送 250 元，到账 1250 元", icon: "/assets/icons/profile-star.png" },
-  { title: "余额即享支付", desc: "储值余额可在结算时直接使用", icon: "/assets/icons/profile-coupon.png" },
-  { title: "本金与赠送分记", desc: "充值本金与赠送金额分别记账，清晰可查", icon: "/assets/icons/profile-ticket.png" }
-];
-
 function pickRecommendations(products) {
   const list = Array.isArray(products) ? products : [];
   const preferred = ["tea-001", "tea-014"]
@@ -103,6 +88,9 @@ const DEFAULT_PLANS = [
     id: "recharge-500",
     title: "充 500 送 100",
     description: "充值 500 元，赠送 100 元，到账 600 元",
+    principalFen: 50000,
+    bonusFen: 10000,
+    totalFen: 60000,
     principal: "500.00",
     bonus: "100.00",
     total: "600.00"
@@ -111,6 +99,9 @@ const DEFAULT_PLANS = [
     id: "recharge-1000",
     title: "充 1000 送 250",
     description: "充值 1000 元，赠送 250 元，到账 1250 元",
+    principalFen: 100000,
+    bonusFen: 25000,
+    totalFen: 125000,
     principal: "1000.00",
     bonus: "250.00",
     total: "1250.00"
@@ -131,11 +122,66 @@ function formatMoneyDisplay(value) {
 }
 
 function decoratePlans(plans) {
-  return (plans || []).map((plan) => Object.assign({}, plan, {
-    principalDisplay: formatMoneyDisplay(plan.principal),
-    bonusDisplay: formatMoneyDisplay(plan.bonus),
-    totalDisplay: formatMoneyDisplay(plan.total)
+  return (plans || []).map((plan) => {
+    const principalDisplay = formatMoneyDisplay(plan.principal);
+    const bonusDisplay = formatMoneyDisplay(plan.bonus);
+    const totalDisplay = formatMoneyDisplay(plan.total);
+    const bonusNum = Number(plan.bonusFen != null ? plan.bonusFen : (Number(plan.bonus) || 0) * 100);
+    const hasBonus = Number.isFinite(bonusNum) && bonusNum > 0;
+    const summaryText = String(plan.title || "").trim()
+      || (hasBonus ? `充 ${principalDisplay} 送 ${bonusDisplay}` : `充 ${principalDisplay} 元`);
+    const detailDesc = String(plan.description || "").trim()
+      || (hasBonus
+        ? `充值 ${principalDisplay} 元，赠送 ${bonusDisplay} 元，到账 ${totalDisplay} 元`
+        : `充值 ${principalDisplay} 元，到账 ${totalDisplay} 元`);
+    return Object.assign({}, plan, {
+      principalDisplay,
+      bonusDisplay,
+      totalDisplay,
+      hasBonus,
+      summaryText,
+      detailDesc
+    });
+  });
+}
+
+function buildGuestPlanTip(plans) {
+  const list = (plans || []).slice(0, 2).map((item) => item.summaryText).filter(Boolean);
+  return list.length ? list.join(" · ") : "会员储值享专属礼遇";
+}
+
+function buildMemberHighlights(plans, walletInfo) {
+  const list = Array.isArray(plans) ? plans : [];
+  const items = [];
+  if (list[0]) {
+    items.push({ title: "储值礼遇", desc: list[0].summaryText, icon: "/assets/icons/profile-wallet.png" });
+  }
+  if (list[1]) {
+    items.push({ title: "进阶礼遇", desc: list[1].summaryText, icon: "/assets/icons/profile-star.png" });
+  }
+  items.push({
+    title: "当前余额",
+    desc: `¥${(walletInfo && walletInfo.balance) || "0.00"}`,
+    icon: "/assets/icons/profile-coupon.png"
+  });
+  return items;
+}
+
+function buildBenefitDetails(plans) {
+  const planRows = (plans || []).map((plan, index) => ({
+    title: plan.summaryText,
+    desc: plan.detailDesc,
+    icon: index % 2 === 0 ? "/assets/icons/profile-wallet.png" : "/assets/icons/profile-star.png"
   }));
+  return planRows.concat([
+    { title: "余额即享支付", desc: "储值余额可在结算时直接使用", icon: "/assets/icons/profile-coupon.png" },
+    { title: "本金与赠送分记", desc: "充值本金与赠送金额分别记账，清晰可查", icon: "/assets/icons/profile-ticket.png" }
+  ]);
+}
+
+function formatPlansClause(plans) {
+  const parts = (plans || []).map((item) => item.summaryText).filter(Boolean);
+  return parts.length ? parts.join("、") : "以当前门店储值档位为准";
 }
 
 function getSelectedPlan(plans, planId) {
@@ -161,13 +207,15 @@ function getSheetPayText(memberInfo, payment, memberStatusReady, plan) {
 }
 
 const memberBootstrap = buildMemberPageBootstrap(member, emptyWallet);
+const initialPlans = decoratePlans(DEFAULT_PLANS);
 
 Page(withPrivacy({
   data: {
     member: memberBootstrap.member,
     wallet: memberBootstrap.wallet,
     memberStatusReady: memberBootstrap.memberStatusReady,
-    plans: decoratePlans(DEFAULT_PLANS),
+    plans: initialPlans,
+    guestPlanTip: buildGuestPlanTip(initialPlans),
     payment: {
       realPaymentReady: false,
       testRechargeEnabled: false
@@ -177,7 +225,7 @@ Page(withPrivacy({
       memberBootstrap.member,
       { testRechargeEnabled: false },
       memberBootstrap.memberStatusReady,
-      DEFAULT_PLANS[0]
+      initialPlans[0]
     ),
     nameInput: "",
     agreementAccepted: false,
@@ -186,9 +234,9 @@ Page(withPrivacy({
     activationSubmitting: false,
     rechargeSubmitting: false,
     rechargeSheetOpen: false,
-    highlights,
+    highlights: buildMemberHighlights(initialPlans, memberBootstrap.wallet),
     level: buildLevel(memberBootstrap.member),
-    benefitDetails,
+    benefitDetails: buildBenefitDetails(initialPlans),
     recommendations: [],
     subscriptionTemplates: [],
     loadingMember: !memberBootstrap.memberStatusReady,
@@ -314,17 +362,14 @@ Page(withPrivacy({
         wallet: walletInfo,
         memberStatusReady: true,
         plans,
+        guestPlanTip: buildGuestPlanTip(plans),
         payment,
         selectedPlanId,
         sheetPayText: getSheetPayText(memberInfo, payment, true, selectedPlan),
         nameInput: this.data.nameInput || (memberInfo.isMember ? memberInfo.name : ""),
         level: buildLevel(memberInfo),
-        benefitDetails,
-        highlights: [
-          { title: "储值礼遇", desc: "充 500 送 100", icon: "/assets/icons/profile-wallet.png" },
-          { title: "进阶礼遇", desc: "充 1000 送 250", icon: "/assets/icons/profile-star.png" },
-          { title: "当前余额", desc: `¥${walletInfo.balance || "0.00"}`, icon: "/assets/icons/profile-coupon.png" }
-        ],
+        benefitDetails: buildBenefitDetails(plans),
+        highlights: buildMemberHighlights(plans, walletInfo),
         subscriptionTemplates: result.subscriptionTemplates || []
       });
       this.refreshActivationState();
@@ -337,6 +382,9 @@ Page(withPrivacy({
       const ready = true;
       this.setData({
         plans,
+        guestPlanTip: buildGuestPlanTip(plans),
+        benefitDetails: buildBenefitDetails(plans),
+        highlights: buildMemberHighlights(plans, this.data.wallet),
         payment,
         memberStatusReady: ready,
         selectedPlanId: plans[0].id,
@@ -410,9 +458,10 @@ Page(withPrivacy({
   },
 
   showMemberAgreement() {
+    const clause = formatPlansClause(this.data.plans);
     wx.showModal({
       title: "会员及储值规则",
-      content: "当前储值礼遇：充 500 送 100、充 1000 送 250。充值本金与赠送金额分别记账，余额仅限禾煦消费使用。退款及赠送金额处理以门店公示规则为准；如需帮助，请联系门店。",
+      content: `当前储值礼遇：${clause}。充值本金与赠送金额分别记账，余额仅限禾煦消费使用。退款及赠送金额处理以门店公示规则为准；如需帮助，请联系门店。`,
       showCancel: false
     });
   },
@@ -583,9 +632,10 @@ Page(withPrivacy({
   },
 
   showAllBenefits() {
+    const clause = formatPlansClause(this.data.plans);
     wx.showModal({
       title: "会员权益",
-      content: "储值礼遇：充 500 送 100（到账 600）、充 1000 送 250（到账 1250）。本金与赠送金额分别记账，余额可在禾煦结算时使用。",
+      content: `储值礼遇：${clause}。本金与赠送金额分别记账，余额可在禾煦结算时使用。`,
       showCancel: false
     });
   },

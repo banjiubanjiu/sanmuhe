@@ -160,7 +160,7 @@
       >
         <view class="pay-row-main">
           <view class="pay-row-title">会员余额</view>
-          <view class="pay-row-sub">余额 ¥{{walletBalance}}{{balanceAvailable ? '' : ' · 不足'}}</view>
+          <view class="pay-row-sub">余额 ¥{{walletBalance}}{{balanceAvailable ? ' · 推荐优先使用' : ' · 余额不足'}}</view>
         </view>
       </view>
       <view
@@ -179,7 +179,7 @@
         <view>合计 {{count}} 件{{!isDineIn && deliveryMethod === 'shipping' && freightCollect ? ' · 运费到付' : (!isDineIn && deliveryMethod === 'shipping' && shippingFee > 0 ? ' · 含运费' : '')}}</view>
         <text>¥{{payableTotal || total}}</text>
       </view>
-      <button class="checkout-action" loading="{{submitting}}" disabled="{{submitting}}" bindtap="submitOrder">{{payMode === 'balance' ? '余额支付' : '去支付'}}</button>
+      <button class="checkout-action" loading="{{submitting}}" disabled="{{submitting}}" bindtap="submitOrder">{{payMode === 'balance' ? '余额支付' : '微信支付'}}</button>
     </view>
   </block>
 

@@ -12,6 +12,13 @@ const { resolveCloudImage } = require("../../config/assets");
 const { getBookingDays } = require("../../utils/date");
 const { withPrivacy } = require("../../utils/privacy");
 const { buildShareMessage } = require("../../utils/share");
+const { writeMemberSnapshot } = require("../../utils/memberSnapshot");
+const {
+  readInitialMemberWallet,
+  resolvePreferredPayMode,
+  waitWithTimeout,
+  confirmPayModeWhenBalanceAvailable
+} = require("../../utils/paymentPreference");
 
 const CONTACT_KEY = "sanmuhe_contact";
 const LOCAL_FALLBACK_STORE = getStore();
@@ -286,6 +293,9 @@ Page(withPrivacy({
     walletBalanceFen: 0,
     balanceAvailable: false,
     payMode: "wechat",
+    payModeTouched: false,
+    memberPaymentLoaded: false,
+    submitting: false,
     showManualPhone: false,
     bookingOpen: false,
     pickMode: "start", // start | end — 提示下一步要点什么
@@ -296,6 +306,7 @@ Page(withPrivacy({
   onLoad() {
     const days = decorateDays(getBookingDays());
     const contact = wx.getStorageSync(CONTACT_KEY) || {};
+    const initialWallet = readInitialMemberWallet();
     const selectedDay = days[0].value;
     const cells = markPastCells(buildSlotCells([], "", ""), selectedDay);
     this.setData({
@@ -305,11 +316,23 @@ Page(withPrivacy({
       selectedDayText: getDayText(days, selectedDay),
       slotCells: cells,
       name: contact.consignee || contact.name || "",
-      phone: contact.phone || ""
+      phone: contact.phone || "",
+      isMember: initialWallet.isMember,
+      walletBalance: initialWallet.walletBalance,
+      walletBalanceFen: initialWallet.walletBalanceFen,
+      payModeTouched: false,
+      memberPaymentLoaded: false
     });
     this.loadCatalog();
     this.loadMemberPayment();
     this.loadReservedSlots(selectedDay);
+    this._didLoad = true;
+  },
+
+  onShow() {
+    if (this._didLoad) {
+      this.loadMemberPayment();
+    }
   },
 
   onShareAppMessage() {
@@ -322,19 +345,38 @@ Page(withPrivacy({
   },
 
   loadMemberPayment() {
-    getMemberCenter().then((result) => {
+    const request = getMemberCenter().then((result) => {
       const isMember = Boolean(result && result.member && result.member.isMember);
       const walletBalanceFen = Math.max(0, Number(result && result.wallet && result.wallet.balanceFen) || 0);
+      const walletBalance = (result && result.wallet && result.wallet.balance) || formatFen(walletBalanceFen);
       const balanceAvailable = isMember && walletBalanceFen >= Math.round(Number(this.data.selectedPrice || 0) * 100);
+      const payMode = resolvePreferredPayMode(balanceAvailable, this.data.payMode, this.data.payModeTouched);
+      if (result && result.member) {
+        writeMemberSnapshot({
+          member: Object.assign({}, result.member, { isMember, balance: walletBalance }),
+          wallet: Object.assign({}, result.wallet || {}, { balance: walletBalance, enabled: isMember })
+        });
+      }
       this.setData({
         isMember,
-        walletBalance: result && result.wallet && result.wallet.balance || formatFen(walletBalanceFen),
+        walletBalance,
         walletBalanceFen,
-        balanceAvailable
+        balanceAvailable,
+        payMode,
+        memberPaymentLoaded: true
       });
     }).catch(() => {
-      this.setData({ isMember: false, walletBalance: "0.00", walletBalanceFen: 0, balanceAvailable: false, payMode: "wechat" });
+      this.setData({
+        isMember: false,
+        walletBalance: "0.00",
+        walletBalanceFen: 0,
+        balanceAvailable: false,
+        payMode: "wechat",
+        memberPaymentLoaded: true
+      });
     });
+    this._memberPaymentPromise = request;
+    return request;
   },
 
   choosePayMode(event) {
@@ -343,7 +385,7 @@ Page(withPrivacy({
       wx.showToast({ title: "会员余额不足", icon: "none" });
       return;
     }
-    this.setData({ payMode });
+    this.setData({ payMode, payModeTouched: true });
   },
   refreshCells(startTime, endTime, reservedSlots) {
     const reserved = reservedSlots !== undefined ? reservedSlots : this.data.reservedSlots;
@@ -603,15 +645,16 @@ Page(withPrivacy({
     }
     const balanceAvailable = this.data.isMember
       && this.data.walletBalanceFen >= Math.round(Number(this.data.selectedPrice || 0) * 100);
+    const payMode = resolvePreferredPayMode(balanceAvailable, this.data.payMode, this.data.payModeTouched);
     this.setData({
       bookingOpen: true,
       balanceAvailable,
-      payMode: this.data.payMode === "balance" && !balanceAvailable ? "wechat" : this.data.payMode
+      payMode
     });
   },
 
   closeBooking() {
-    this.setData({ bookingOpen: false });
+    this.setData({ bookingOpen: false, payModeTouched: false });
   },
 
   noop() {},
@@ -658,6 +701,9 @@ Page(withPrivacy({
   },
 
   submitReservation() {
+    if (this.data.submitting) {
+      return;
+    }
     const {
       selectedDay,
       selectedTime,
@@ -700,10 +746,6 @@ Page(withPrivacy({
       return;
     }
 
-    let payMode = this.data.payMode === "balance" ? "balance" : "wechat";
-    if (payMode === "balance" && !this.data.balanceAvailable) {
-      payMode = "wechat";
-    }
     const payload = {
       storeId: room.storeId || this.currentStoreId(),
       roomId: room.id,
@@ -721,8 +763,40 @@ Page(withPrivacy({
       note
     };
 
+    const preparePayMode = () => {
+      const waitWallet = (!this.data.memberPaymentLoaded && this._memberPaymentPromise)
+        ? waitWithTimeout(this._memberPaymentPromise, 1500)
+        : Promise.resolve();
+      return waitWallet.then(() => {
+        const balanceAvailable = this.data.isMember
+          && this.data.walletBalanceFen >= Math.round(Number(quote.price || 0) * 100);
+        let payMode = resolvePreferredPayMode(balanceAvailable, this.data.payMode, this.data.payModeTouched);
+        if (payMode === "balance" && !balanceAvailable) {
+          payMode = "wechat";
+        }
+        if (payMode === "wechat" && balanceAvailable) {
+          return confirmPayModeWhenBalanceAvailable({
+            balanceText: this.data.walletBalance,
+            payableAmount: quote.price
+          }).then((chosen) => {
+            const finalMode = chosen === "balance" ? "balance" : "wechat";
+            if (finalMode !== this.data.payMode) {
+              this.setData({ payMode: finalMode });
+            }
+            return finalMode;
+          });
+        }
+        if (payMode !== this.data.payMode) {
+          this.setData({ payMode });
+        }
+        return payMode;
+      });
+    };
+
+    this.setData({ submitting: true });
     this.requestPrivacy("我们需要收集预约联系人、手机号、到店人数、预约日期时段和备注，用于门店确认茶室预约和后续服务联系。").then((accepted) => {
       if (!accepted) {
+        this.setData({ submitting: false });
         return;
       }
       wx.setStorageSync(CONTACT_KEY, {
@@ -730,8 +804,9 @@ Page(withPrivacy({
         phone,
         address: (wx.getStorageSync(CONTACT_KEY) || {}).address || ""
       });
-      createReservation(payload).then((result) => {
+      return preparePayMode().then((payMode) => createReservation(payload).then((result) => {
         if (result && result.ok === false) {
+          this.setData({ submitting: false });
           wx.showToast({ title: result.message || "预约失败", icon: "none" });
           if (/时段|冲突|重叠|预约/.test(result.message || "")) {
             this.loadReservedSlots(selectedDay);
@@ -746,42 +821,57 @@ Page(withPrivacy({
         }
         // 茶室预约必须在线支付后生效
         if (result && (result.status === "待支付" || result.needPayment || result.requiresPayment)) {
-          this.handleReservationPayment(result, payMode);
+          this.handleReservationPayment(result, payMode, quote.price);
           return;
         }
+        this.setData({ submitting: false });
         wx.showModal({
           title: "预约已提交",
           content: "请尽快完成支付以确认预约。",
           showCancel: false,
           success: () => {
-            this.setData({ bookingOpen: false });
+            this.setData({ bookingOpen: false, payModeTouched: false });
             wx.navigateTo({ url: "/pages/my-records/index?tab=reservation" });
           }
         });
-      }).catch(() => {
+      })).catch(() => {
+        this.setData({ submitting: false });
         wx.showModal({
           title: "预约未提交",
           content: "预约服务暂时繁忙，请稍后重试。本次预约尚未提交成功。",
           showCancel: false
         });
       });
+    }).catch(() => {
+      this.setData({ submitting: false });
     });
   },
 
-  handleReservationPayment(reservation, payMode) {
+  handleReservationPayment(reservation, payMode, quotedPrice) {
     const lockMinutes = this.data.lockMinutes || 15;
     const cancelHours = this.data.cancelAdvanceHours || 12;
     payReservation(reservation, payMode).then(() => {
+      if (payMode === "balance") {
+        const nextBalanceFen = Math.max(0, this.data.walletBalanceFen - Math.round(Number(quotedPrice || this.data.selectedPrice || 0) * 100));
+        const nextBalance = formatFen(nextBalanceFen);
+        this.setData({ walletBalanceFen: nextBalanceFen, walletBalance: nextBalance });
+        writeMemberSnapshot({
+          member: { isMember: true, balance: nextBalance },
+          wallet: { balance: nextBalance, enabled: true }
+        });
+      }
+      this.setData({ submitting: false });
       wx.showModal({
         title: "预约已确认",
         content: `支付成功，茶室预约已确认。如需取消请至少提前 ${cancelHours} 小时操作，费用将原路退回。`,
         showCancel: false,
         success: () => {
-          this.setData({ bookingOpen: false });
+          this.setData({ bookingOpen: false, payModeTouched: false });
           wx.navigateTo({ url: "/pages/my-records/index?tab=reservation" });
         }
       });
     }).catch((error) => {
+      this.setData({ submitting: false });
       const isUserCancel = error && error.raw && (error.raw.errCode === -2 || /cancel|取消/i.test(error.raw.errMsg || error.message || ""));
       wx.showModal({
         title: isUserCancel ? "支付未完成" : "支付失败",
@@ -790,7 +880,7 @@ Page(withPrivacy({
           : (error && error.message ? error.message : "支付失败，请稍后重试"),
         showCancel: false,
         success: () => {
-          this.setData({ bookingOpen: false });
+          this.setData({ bookingOpen: false, payModeTouched: false });
           wx.navigateTo({ url: "/pages/my-records/index?tab=reservation" });
         }
       });

@@ -5,6 +5,13 @@ const tableUtil = require("../../utils/table");
 const addressUtil = require("../../utils/address");
 const { getStore } = require("../../data/store");
 const { withPrivacy } = require("../../utils/privacy");
+const { writeMemberSnapshot } = require("../../utils/memberSnapshot");
+const {
+  readInitialMemberWallet,
+  resolvePreferredPayMode,
+  waitWithTimeout,
+  confirmPayModeWhenBalanceAvailable
+} = require("../../utils/paymentPreference");
 
 const SHOP_CATEGORY_KEY = "sanmuhe_shop_category";
 const PICKUP_CONTACT_KEY = "sanmuhe_pickup_contact";
@@ -138,20 +145,6 @@ function formatTableDisplay(table) {
   return `桌 ${value}`;
 }
 
-function resolveDefaultPayMode(balanceAvailable, currentMode) {
-  // 小程序仅支持余额 / 微信；余额不足时从 balance 回退到 wechat
-  if (currentMode === "wechat") {
-    return "wechat";
-  }
-  if (currentMode === "balance" && balanceAvailable) {
-    return "balance";
-  }
-  if (balanceAvailable) {
-    return "balance";
-  }
-  return "wechat";
-}
-
 function payHintText() {
   // 底栏按钮已说明动作，页内不再堆解释文案
   return "";
@@ -199,6 +192,8 @@ Page(withPrivacy({
     balanceAfter: "0.00",
     balanceAvailable: false,
     payMode: "wechat",
+    payModeTouched: false,
+    memberPaymentLoaded: false,
     payHintText: "",
     mode: "retail",
     isDineIn: false,
@@ -240,8 +235,9 @@ Page(withPrivacy({
     const mode = options.mode === "dinein" ? "dinein" : "retail";
     const isDineIn = mode === "dinein";
     const saved = isDineIn ? addressViewModel(null) : addressViewModel(loadSavedAddress());
-    // 本地缓存先铺底，避免先闪「未绑定」再跳成「已绑定」
+    // 本地缓存先铺底，避免先闪「未绑定」或先闪微信支付再跳会员余额
     const pickup = loadPickupContact();
+    const initialWallet = readInitialMemberWallet();
     const localPhone = !isDineIn && pickup.phone && /^1\d{10}$/.test(pickup.phone)
       ? pickup.phone
       : "";
@@ -249,6 +245,11 @@ Page(withPrivacy({
       statusBarHeight: (systemInfo && systemInfo.statusBarHeight) || 20,
       mode,
       isDineIn,
+      isMember: initialWallet.isMember,
+      walletBalance: initialWallet.walletBalance,
+      walletBalanceFen: initialWallet.walletBalanceFen,
+      payModeTouched: false,
+      memberPaymentLoaded: false,
       pageTitle: isDineIn ? "确认茶单" : "确认茶品",
       emptyTitle: isDineIn ? "还没有选择堂饮茶品" : "还没有选择茶品",
       emptyCopy: isDineIn
@@ -303,7 +304,7 @@ Page(withPrivacy({
     const shippingHint = this.data.isDineIn ? "" : shippingHintText(deliveryMethod);
     const balanceAvailable = this.data.isMember && this.data.walletBalanceFen >= Math.round(payableTotal * 100);
     const balanceAfter = formatFen(this.data.walletBalanceFen - Math.round(payableTotal * 100));
-    const payMode = resolveDefaultPayMode(balanceAvailable, this.data.payMode);
+    const payMode = resolvePreferredPayMode(balanceAvailable, this.data.payMode, this.data.payModeTouched);
     this.setData({
       cart,
       items,
@@ -327,13 +328,20 @@ Page(withPrivacy({
   },
 
   loadMemberPayment() {
-    getMemberCenter().then((result) => {
+    const request = getMemberCenter().then((result) => {
       const isMember = !!(result.member && result.member.isMember);
       const walletBalanceFen = Math.max(0, Number(result.wallet && result.wallet.balanceFen) || 0);
       const payable = Math.max(0, Number(this.data.payableTotal != null ? this.data.payableTotal : this.data.total) || 0);
       const balanceAvailable = isMember && walletBalanceFen >= Math.round(payable * 100);
       const balanceAfter = formatFen(walletBalanceFen - Math.round(payable * 100));
-      const payMode = resolveDefaultPayMode(balanceAvailable, this.data.payMode);
+      const payMode = resolvePreferredPayMode(balanceAvailable, this.data.payMode, this.data.payModeTouched);
+      const walletBalance = (result.wallet && result.wallet.balance) || formatFen(walletBalanceFen);
+      if (result.member) {
+        writeMemberSnapshot({
+          member: Object.assign({}, result.member, { isMember, balance: walletBalance }),
+          wallet: Object.assign({}, result.wallet || {}, { balance: walletBalance, enabled: isMember })
+        });
+      }
       // 已绑定手机号：自提无需再填（云端 openid 绑定）
       const contact = result.contact || {};
       // 云端绑定优先；本地已有号也算已绑定，避免云端慢/失败时来回跳
@@ -344,11 +352,12 @@ Page(withPrivacy({
       const memberName = result.member && result.member.name ? String(result.member.name).trim() : "";
       const patch = {
         isMember,
-        walletBalance: result.wallet && result.wallet.balance || "0.00",
+        walletBalance,
         walletBalanceFen,
         balanceAfter,
         balanceAvailable,
         payMode,
+        memberPaymentLoaded: true,
         payHintText: payHintText(payMode, balanceAfter, this.data.isDineIn, this.data.deliveryMethod),
         hasBoundPhone,
         phoneMasked: contact.phoneMasked || this.data.phoneMasked || "",
@@ -376,6 +385,7 @@ Page(withPrivacy({
         balanceAfter: "0.00",
         balanceAvailable: false,
         payMode,
+        memberPaymentLoaded: true,
         payHintText: payHintText(payMode, "0.00", this.data.isDineIn, this.data.deliveryMethod),
         hasBoundPhone: Boolean(localPhone),
         phone: localPhone,
@@ -383,6 +393,8 @@ Page(withPrivacy({
         contactReady: true
       });
     });
+    this._memberPaymentPromise = request;
+    return request;
   },
 
   chooseDelivery(event) {
@@ -429,6 +441,7 @@ Page(withPrivacy({
     const payMode = mode === "balance" ? "balance" : "wechat";
     this.setData({
       payMode,
+      payModeTouched: true,
       payHintText: payHintText(payMode, this.data.balanceAfter, this.data.isDineIn, this.data.deliveryMethod)
     });
   },
@@ -552,14 +565,8 @@ Page(withPrivacy({
       consignee,
       phone,
       address,
-      hasAddress,
-      balanceAvailable
+      hasAddress
     } = this.data;
-    // 强制在线支付：余额不足时不允许提交 balance
-    let payMode = this.data.payMode === "balance" ? "balance" : "wechat";
-    if (payMode === "balance" && !balanceAvailable) {
-      payMode = "wechat";
-    }
     if (submitting) {
       return;
     }
@@ -613,77 +620,117 @@ Page(withPrivacy({
       : (deliveryMethod === "pickup"
         ? ((mobile && /^1\d{10}$/.test(mobile)) ? mobile : "")
         : mobile);
-    const payload = {
-      items: cart,
-      total,
-      deliveryMethod: isDineIn ? "onsite" : deliveryMethod,
-      payMode,
-      // 小程序不提供柜台付款，始终走在线支付
-      skipPayment: false,
-      source: isDineIn ? "dinein-tea-menu" : "retail-tea-catalog",
-      bizType: isDineIn ? "dinein" : "retail",
-      consignee: isDineIn ? "到店顾客" : (deliveryMethod === "pickup" ? pickupName : name),
-      phone: orderPhone,
-      address: !isDineIn && deliveryMethod === "shipping" ? fullAddress : "",
-      province: !isDineIn && deliveryMethod === "shipping" ? (savedAddress.province || "") : "",
-      city: !isDineIn && deliveryMethod === "shipping" ? (savedAddress.city || "") : "",
-      district: !isDineIn && deliveryMethod === "shipping" ? (savedAddress.district || "") : "",
-      detailAddress: !isDineIn && deliveryMethod === "shipping" ? (savedAddress.detailAddress || "") : "",
-      postalCode: !isDineIn && deliveryMethod === "shipping" ? (savedAddress.postalCode || "") : "",
-      tableNo: table,
-      table: table,
-      pickupNote: isDineIn
-        ? (table ? `桌号 ${table}` : "")
-        : (deliveryMethod === "pickup" ? `到店自提 · ${pickupName}` : ""),
-      remark: isDineIn ? tableUtil.formatTableRemark(table, note) : note
-    };
 
     this.setData({ submitting: true });
-    createOrder(payload).then((result) => {
-      if (result && result.ok === false) {
-        wx.showToast({ title: result.message || "提交失败", icon: "none" });
-        this.setData({ submitting: false });
-        return null;
-      }
 
-      // 微信支付：技术上需先落「待支付」单号再调起收银台；业务上只有付成功才算订单成功
-      if (payMode === "wechat") {
-        return payOrder({
-          _id: result.id,
-          orderId: result.id,
-          orderNo: result.orderNo
-        }).then(() => ({ result, paid: "wechat" }))
-          .catch((error) => {
-            const msg = (error && error.errMsg) || (error && error.message) || "";
-            const cancelled = /cancel|取消/i.test(msg);
-            const alreadyPaid = error && error.code === "ALREADY_PAID_ON_WECHAT";
-            if (alreadyPaid) {
-              return { result, paid: "wechat" };
+    const preparePayMode = () => {
+      const waitWallet = (!this.data.memberPaymentLoaded && this._memberPaymentPromise)
+        ? waitWithTimeout(this._memberPaymentPromise, 1500)
+        : Promise.resolve();
+      return waitWallet.then(() => {
+        const payable = Math.max(0, Number(this.data.payableTotal != null ? this.data.payableTotal : total) || 0);
+        const balanceAvailable = this.data.isMember && this.data.walletBalanceFen >= Math.round(payable * 100);
+        let payMode = resolvePreferredPayMode(balanceAvailable, this.data.payMode, this.data.payModeTouched);
+        if (payMode === "balance" && !balanceAvailable) {
+          payMode = "wechat";
+        }
+        if (payMode === "wechat" && balanceAvailable) {
+          return confirmPayModeWhenBalanceAvailable({
+            balanceText: this.data.walletBalance,
+            payableAmount: payable
+          }).then((chosen) => {
+            const finalMode = chosen === "balance" ? "balance" : "wechat";
+            if (finalMode !== this.data.payMode) {
+              this.setData({ payMode: finalMode });
             }
-            const detail = msg
-              .replace(/^requestPayment:fail\s*/i, "")
-              .replace(/^cloud\.callFunction:fail\s*/i, "")
-              .trim();
-            return {
-              result,
-              paid: "pending",
-              cancelled,
-              payError: cancelled
-                ? "你已取消支付，订单尚未成功。可继续付款，或稍后在「我的订单」处理。"
-                : (`${detail || "支付未完成"}。订单尚未成功，请继续完成付款。`)
-            };
+            return finalMode;
           });
-      }
+        }
+        if (payMode !== this.data.payMode) {
+          this.setData({ payMode });
+        }
+        return payMode;
+      });
+    };
 
-      // 余额支付：服务端应直接扣款成功
-      if (result.payMode === "balance" && result.payStatus === "paid") {
-        return { result, paid: "balance" };
-      }
-      return {
-        result,
-        paid: "pending",
-        payError: result.message || "支付结果未确认，请在「我的订单」查看"
+    preparePayMode().then((payMode) => {
+      const payload = {
+        items: cart,
+        total,
+        deliveryMethod: isDineIn ? "onsite" : deliveryMethod,
+        payMode,
+        // 小程序不提供柜台付款，始终走在线支付
+        skipPayment: false,
+        source: isDineIn ? "dinein-tea-menu" : "retail-tea-catalog",
+        bizType: isDineIn ? "dinein" : "retail",
+        consignee: isDineIn ? "到店顾客" : (deliveryMethod === "pickup" ? pickupName : name),
+        phone: orderPhone,
+        address: !isDineIn && deliveryMethod === "shipping" ? fullAddress : "",
+        province: !isDineIn && deliveryMethod === "shipping" ? (savedAddress.province || "") : "",
+        city: !isDineIn && deliveryMethod === "shipping" ? (savedAddress.city || "") : "",
+        district: !isDineIn && deliveryMethod === "shipping" ? (savedAddress.district || "") : "",
+        detailAddress: !isDineIn && deliveryMethod === "shipping" ? (savedAddress.detailAddress || "") : "",
+        postalCode: !isDineIn && deliveryMethod === "shipping" ? (savedAddress.postalCode || "") : "",
+        tableNo: table,
+        table: table,
+        pickupNote: isDineIn
+          ? (table ? `桌号 ${table}` : "")
+          : (deliveryMethod === "pickup" ? `到店自提 · ${pickupName}` : ""),
+        remark: isDineIn ? tableUtil.formatTableRemark(table, note) : note
       };
+
+      return createOrder(payload).then((result) => {
+        if (result && result.ok === false) {
+          wx.showToast({ title: result.message || "提交失败", icon: "none" });
+          this.setData({ submitting: false });
+          return null;
+        }
+
+        // 微信支付：技术上需先落「待支付」单号再调起收银台；业务上只有付成功才算订单成功
+        if (payMode === "wechat") {
+          return payOrder({
+            _id: result.id,
+            orderId: result.id,
+            orderNo: result.orderNo
+          }).then(() => ({ result, paid: "wechat" }))
+            .catch((error) => {
+              const msg = (error && error.errMsg) || (error && error.message) || "";
+              const cancelled = /cancel|取消/i.test(msg);
+              const alreadyPaid = error && error.code === "ALREADY_PAID_ON_WECHAT";
+              if (alreadyPaid) {
+                return { result, paid: "wechat" };
+              }
+              const detail = msg
+                .replace(/^requestPayment:fail\s*/i, "")
+                .replace(/^cloud\.callFunction:fail\s*/i, "")
+                .trim();
+              return {
+                result,
+                paid: "pending",
+                cancelled,
+                payError: cancelled
+                  ? "你已取消支付，订单尚未成功。可继续付款，或稍后在「我的订单」处理。"
+                  : (`${detail || "支付未完成"}。订单尚未成功，请继续完成付款。`)
+              };
+            });
+        }
+
+        // 余额支付：服务端应直接扣款成功
+        if (result.payMode === "balance" && result.payStatus === "paid") {
+          const nextBalanceFen = Math.max(0, this.data.walletBalanceFen - Math.round(Number(result.total || total || 0) * 100));
+          const nextBalance = formatFen(nextBalanceFen);
+          writeMemberSnapshot({
+            member: { isMember: true, balance: nextBalance },
+            wallet: { balance: nextBalance, enabled: true }
+          });
+          return { result, paid: "balance" };
+        }
+        return {
+          result,
+          paid: "pending",
+          payError: result.message || "支付结果未确认，请在「我的订单」查看"
+        };
+      });
     }).then((outcome) => {
       if (!outcome) {
         return;

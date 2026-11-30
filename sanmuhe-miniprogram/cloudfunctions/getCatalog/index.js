@@ -254,9 +254,99 @@ function assembleDrinkMenu(productCategories, drinkRows) {
   return [];
 }
 
+const APP_META_COLLECTION = "app_meta";
+const VERSION_REPORT_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const lastRecordedVersionByEnv = {};
+
+function cleanVersionString(value) {
+  const text = String(value || "").trim().slice(0, 24);
+  return /^\d+\.\d+(?:\.\d+)?$/.test(text) ? text : "";
+}
+
+async function recordClientVersion(clientMeta) {
+  if (!clientMeta || typeof clientMeta !== "object") {
+    return;
+  }
+  const envVersion = String(clientMeta.envVersion || "").trim();
+  if (envVersion !== "release" && envVersion !== "trial") {
+    return;
+  }
+  const wxVersion = cleanVersionString(clientMeta.version);
+  const buildVersion = cleanVersionString(clientMeta.buildVersion);
+  const version = envVersion === "release"
+    ? (wxVersion || buildVersion)
+    : (buildVersion || wxVersion);
+  if (!version) {
+    return;
+  }
+  const now = Date.now();
+  const cached = lastRecordedVersionByEnv[envVersion];
+  if (cached && cached.version === version && (now - cached.at) < VERSION_REPORT_INTERVAL_MS) {
+    return;
+  }
+  try {
+    await ensureCollection(APP_META_COLLECTION);
+    const docId = `miniprogram_${envVersion}`;
+    await db.collection(APP_META_COLLECTION).doc(docId).set({
+      data: {
+        envVersion,
+        version,
+        wxVersion,
+        buildVersion,
+        lastSeenAt: db.serverDate(),
+        updatedAt: db.serverDate()
+      }
+    });
+    lastRecordedVersionByEnv[envVersion] = { version, at: now };
+  } catch (error) {
+    // 静默上报不阻断主流程
+  }
+}
+
+async function readAppMetaDoc(docId) {
+  try {
+    const res = await db.collection(APP_META_COLLECTION).doc(docId).get();
+    return res && res.data ? res.data : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+async function getReleaseInfo() {
+  await ensureCollection(APP_META_COLLECTION);
+  const [release, trial] = await Promise.all([
+    readAppMetaDoc("miniprogram_release"),
+    readAppMetaDoc("miniprogram_trial")
+  ]);
+  return {
+    ok: true,
+    release: release ? {
+      version: release.version || "",
+      wxVersion: release.wxVersion || "",
+      buildVersion: release.buildVersion || "",
+      lastSeenAt: release.lastSeenAt || release.updatedAt || null
+    } : null,
+    trial: trial ? {
+      version: trial.version || "",
+      wxVersion: trial.wxVersion || "",
+      buildVersion: trial.buildVersion || "",
+      lastSeenAt: trial.lastSeenAt || trial.updatedAt || null
+    } : null
+  };
+}
+
 exports.main = async (event = {}) => {
+  if (event.action === "getReleaseInfo") {
+    return await getReleaseInfo();
+  }
   if (event.action === "health") {
-    return { ok: true, name: "getCatalog" };
+    const releaseInfo = await getReleaseInfo().catch(() => null);
+    return {
+      ok: true,
+      name: "getCatalog",
+      releaseVersion: releaseInfo && releaseInfo.release ? releaseInfo.release.version : "",
+      trialVersion: releaseInfo && releaseInfo.trial ? releaseInfo.trial.version : ""
+    };
   }
 
   const [cloudDrinks, cloudTeaProducts, cloudRooms, cloudEvents, contentBlocks, storeSettings, productCategories, giftBoxes] = await Promise.all([
@@ -267,7 +357,8 @@ exports.main = async (event = {}) => {
     getContentBlocks(),
     getStoreSettings(),
     getProductCategories(),
-    getGiftBoxPlans()
+    getGiftBoxPlans(),
+    recordClientVersion(event.clientMeta)
   ]);
 
   return {

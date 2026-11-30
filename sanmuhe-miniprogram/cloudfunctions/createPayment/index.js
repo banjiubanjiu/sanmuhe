@@ -973,8 +973,8 @@ async function findActiveMember(openid) {
   return member && member.status === "active" && member.phone ? member : null;
 }
 
-/** 门店公示储值权益（金额单位：分），支付侧不信任客户端或脏数据金额 */
-const CANONICAL_MEMBERSHIP_PLANS = {
+/** 默认储值档位兜底（仅数据库尚未初始化对应文档时使用；正式金额以后台维护的 membership_plans 为准） */
+const DEFAULT_MEMBERSHIP_PLANS = {
   "recharge-500": {
     id: "recharge-500",
     title: "充 500 送 100",
@@ -993,17 +993,32 @@ const CANONICAL_MEMBERSHIP_PLANS = {
 
 async function findRechargePlan(planId) {
   const id = cleanText(planId, 80);
-  const canonical = CANONICAL_MEMBERSHIP_PLANS[id];
-  if (!canonical) {
+  if (!id) {
     return null;
   }
+  await ensureCollection("membership_plans");
   const result = await db.collection("membership_plans").where({ id }).limit(1).get();
   const plan = result.data && result.data[0] ? result.data[0] : null;
-  if (plan && plan.enabled === false) {
-    return null;
+  if (plan) {
+    if (plan.enabled === false) {
+      return null;
+    }
+    const principalFen = Math.round(numberField(plan.principalFen));
+    const bonusFen = Math.max(0, Math.round(numberField(plan.bonusFen)));
+    if (!Number.isFinite(principalFen) || principalFen <= 0) {
+      return null;
+    }
+    return Object.assign({}, plan, {
+      id: plan.id,
+      title: cleanText(plan.title, 40) || `充值 ¥${(principalFen / 100).toFixed(2).replace(/\.00$/, "")}`,
+      description: cleanText(plan.description, 120),
+      principalFen,
+      bonusFen
+    });
   }
-  // Always credit the published gift amounts, even if DB copy is stale.
-  return Object.assign({}, plan || {}, canonical);
+  // 仅当数据库尚未初始化默认档位时回退；后台新增或编辑的档位均以数据库为准
+  const fallback = DEFAULT_MEMBERSHIP_PLANS[id];
+  return fallback ? Object.assign({}, fallback) : null;
 }
 
 function createRechargeNo() {

@@ -1,6 +1,27 @@
 const { drinks, teaProducts, rooms, events } = require("../data/catalog");
 const { localImage } = require("../config/assets");
+const { buildVersion } = require("../config/version");
 const { isEventListVisible } = require("./eventStatus");
+
+function getClientVersionMeta() {
+  let envVersion = "";
+  let wxVersion = "";
+  try {
+    if (typeof wx !== "undefined" && typeof wx.getAccountInfoSync === "function") {
+      const info = wx.getAccountInfoSync();
+      const mp = info && info.miniProgram ? info.miniProgram : {};
+      envVersion = String(mp.envVersion || "").trim();
+      wxVersion = String(mp.version || "").trim();
+    }
+  } catch (error) {
+    // ignore
+  }
+  return {
+    envVersion,
+    version: wxVersion,
+    buildVersion: String(buildVersion || "").trim()
+  };
+}
 
 // v4 清理旧版把首页精简预拉取误当完整商城目录写入的污染缓存。
 const CATALOG_CACHE_KEY = "sanmuhe_catalog_cache_v4";
@@ -225,7 +246,7 @@ function callCloud(name, data) {
 }
 
 function fetchCatalogFromCloud() {
-  catalogInFlight = callCloud("getCatalog")
+  catalogInFlight = callCloud("getCatalog", { clientMeta: getClientVersionMeta() })
     .then((result) => {
       const catalog = withCatalogMeta(enrichCatalog(result.catalog || {}), "cloud");
       writeCatalogCache(catalog);

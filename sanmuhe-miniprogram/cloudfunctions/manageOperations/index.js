@@ -1,6 +1,7 @@
 const cloud = require("wx-server-sdk");
 const { hydrateEnv } = require("./secrets");
 const { buildAnalytics, normalizeRangeDays } = require("./analytics");
+const { buildMemberFinanceReport, buildWechatCashbookReport } = require("./financeReports");
 const {
   uploadExpressShipping,
   uploadPickupOrOnsiteShipping,
@@ -303,6 +304,9 @@ const allowedActions = new Set([
   "listAfterSales",
   "updateAfterSale",
   "getAnalytics",
+  "getMemberFinanceReport",
+  "getWechatCashbookReport",
+  "saveFinanceOverride",
   "listContent",
   "saveContent",
   "deleteContent",
@@ -583,6 +587,21 @@ async function readCollection(collection, options = {}) {
   }
   const result = await query.limit(options.limit || 100).get();
   return result.data || [];
+}
+
+async function readAllCollection(collection, maxRows = 5000) {
+  await ensureCollection(collection);
+  const batchSize = 500;
+  const rows = [];
+  let skip = 0;
+  while (rows.length < maxRows) {
+    const res = await db.collection(collection).skip(skip).limit(batchSize).get();
+    const chunk = (res && res.data) || [];
+    rows.push(...chunk);
+    if (chunk.length < batchSize) break;
+    skip += chunk.length;
+  }
+  return rows;
 }
 
 async function findRecord(collection, field, value) {
@@ -3553,6 +3572,15 @@ async function adjustMemberBalance(event, caller) {
   const amountYuan = Number(data.amountYuan != null ? data.amountYuan : event.amountYuan);
   const direction = cleanText(data.direction || event.direction, 10) === "credit" ? "credit" : "debit";
   const reason = cleanText(data.reason || event.reason || event.auditReason, 200);
+  const productSummary = cleanText(data.productSummary || event.productSummary, 160);
+  const teaCostRaw = data.teaCostYuan !== undefined ? data.teaCostYuan : event.teaCostYuan;
+  const boxCostRaw = data.boxCostYuan !== undefined ? data.boxCostYuan : event.boxCostYuan;
+  const teaCostYuan = teaCostRaw !== undefined && teaCostRaw !== null && teaCostRaw !== ""
+    ? Math.max(0, Math.round((Number(teaCostRaw) || 0) * 100) / 100)
+    : null;
+  const boxCostYuan = boxCostRaw !== undefined && boxCostRaw !== null && boxCostRaw !== ""
+    ? Math.max(0, Math.round((Number(boxCostRaw) || 0) * 100) / 100)
+    : null;
   const requestId = cleanText(data.requestId || event.requestId, 64);
 
   if (!memberId) {
@@ -3671,6 +3699,9 @@ async function adjustMemberBalance(event, caller) {
         status: "posted",
         balanceAfterFen,
         reason,
+        productSummary,
+        teaCostYuan,
+        boxCostYuan,
         adminUid: caller.uid || "",
         adminName: caller.username || "",
         requestId,
@@ -3813,6 +3844,9 @@ async function saveGiftBoxPlan(event, caller) {
   const description = cleanText(data.description, 1000);
   const priceMode = data.priceMode === "whole_box" ? "whole_box" : "per_brew";
   const boxFeeFen = Math.max(0, Math.round(Number(data.boxFeeFen) || 0));
+  const boxCostFen = data.boxCostFen !== undefined && data.boxCostFen !== null && data.boxCostFen !== ""
+    ? Math.max(0, Math.round(Number(data.boxCostFen) || 0))
+    : null;
   const selection = data.selection && typeof data.selection === "object" ? data.selection : {};
   const pool = Array.isArray(data.pool) ? data.pool : [];
   const stock = Math.max(0, Math.round(Number(data.stock) || 0));
@@ -3851,6 +3885,7 @@ async function saveGiftBoxPlan(event, caller) {
     category: cleanText(data.category, 20) || "礼盒",
     priceMode,
     boxFeeFen,
+    boxCostFen,
     selection: {
       mode,
       minTypes,
@@ -3865,7 +3900,10 @@ async function saveGiftBoxPlan(event, caller) {
     pool: pool.map((tea) => ({
       teaId: cleanText(tea.teaId, 40),
       name: cleanText(tea.name, 60),
-      priceFen: Math.max(0, Math.round(Number(tea.priceFen) || 0))
+      priceFen: Math.max(0, Math.round(Number(tea.priceFen) || 0)),
+      teaCostFen: tea.teaCostFen !== undefined && tea.teaCostFen !== null && tea.teaCostFen !== ""
+        ? Math.max(0, Math.round(Number(tea.teaCostFen) || 0))
+        : null
     })),
     visible,
     sort,
@@ -4409,7 +4447,11 @@ function normalizeSettings(data = {}) {
     orderNoticeEnabled: data.orderNoticeEnabled !== false,
     staffOrderNoticeEnabled: data.staffOrderNoticeEnabled !== false,
     reservationNoticeEnabled: data.reservationNoticeEnabled !== false,
-    eventNoticeEnabled: data.eventNoticeEnabled !== false
+    eventNoticeEnabled: data.eventNoticeEnabled !== false,
+    /** 微信小程序支付默认结算手续费率（%），用于财务报表推算手续费与净入账 */
+    wechatFeeRatePercent: data.wechatFeeRatePercent !== undefined && data.wechatFeeRatePercent !== null && data.wechatFeeRatePercent !== ""
+      ? Math.min(10, Math.max(0, Math.round((Number(data.wechatFeeRatePercent) || 0) * 1000) / 1000))
+      : 0.54
   };
 }
 
@@ -4457,7 +4499,8 @@ function validateSettingsInput(data = {}, payload = {}) {
     ["levelThreeMinSpend", "三档会员门槛", 0, undefined],
     ["levelOneDiscountRate", "一档会员折扣", 0.01, 1],
     ["levelTwoDiscountRate", "二档会员折扣", 0.01, 1],
-    ["levelThreeDiscountRate", "三档会员折扣", 0.01, 1]
+    ["levelThreeDiscountRate", "三档会员折扣", 0.01, 1],
+    ["wechatFeeRatePercent", "微信支付手续费率（%）", 0, 10]
   ].forEach(([field, label, min, max]) => {
     assertOptionalNumber(data[field], label, { min, max });
   });
@@ -4590,7 +4633,7 @@ function yuanToFen(yuan) {
 function serializeMembershipPlan(item) {
   const principalFen = Math.round(number(item.principalFen));
   const bonusFen = Math.round(number(item.bonusFen));
-  const totalFen = Math.round(number(item.totalFen) || principalFen + bonusFen);
+  const totalFen = principalFen + bonusFen;
   return {
     id: item.id,
     title: item.title,
@@ -4647,7 +4690,10 @@ async function saveMembershipPlan(event, caller) {
     error.code = "INVALID_INPUT";
     throw error;
   }
-  if (principalYuan * 100 !== yuanToFen(principalYuan) || bonusYuan * 100 !== yuanToFen(bonusYuan)) {
+  if (
+    Math.abs(principalYuan * 100 - yuanToFen(principalYuan)) > 1e-6
+    || Math.abs(bonusYuan * 100 - yuanToFen(bonusYuan)) > 1e-6
+  ) {
     const error = new Error("金额最多保留两位小数");
     error.code = "INVALID_INPUT";
     throw error;
@@ -5190,6 +5236,128 @@ exports.main = async (event = {}, context = {}) => {
     }
     if (action === "sendTestNotice") {
       return await sendTestNotice(event, caller);
+    }
+    if (action === "getMemberFinanceReport") {
+      const [
+        members,
+        wallets,
+        recharges,
+        ledger,
+        orders,
+        reservations,
+        teaProducts,
+        drinks,
+        giftBoxPlans,
+        overrides
+      ] = await Promise.all([
+        readAllCollection("members"),
+        readAllCollection("wallet_accounts"),
+        readAllCollection("recharge_orders"),
+        readAllCollection("wallet_ledger"),
+        readAllCollection("orders"),
+        readAllCollection("reservations"),
+        readAllCollection("tea_products"),
+        readAllCollection("drinks"),
+        readAllCollection("gift_box_plans"),
+        readAllCollection("finance_overrides")
+      ]);
+      const report = buildMemberFinanceReport({
+        members,
+        wallets,
+        recharges,
+        ledger,
+        orders,
+        reservations,
+        teaProducts,
+        drinks,
+        giftBoxPlans,
+        overrides,
+        startMonth: cleanText(event.startMonth, 12),
+        endMonth: cleanText(event.endMonth, 12)
+      });
+      return { ok: true, report };
+    }
+    if (action === "getWechatCashbookReport") {
+      const [
+        settingsRes,
+        members,
+        recharges,
+        orders,
+        reservations,
+        teaProducts,
+        drinks,
+        giftBoxPlans,
+        overrides
+      ] = await Promise.all([
+        getSettings(),
+        readAllCollection("members"),
+        readAllCollection("recharge_orders"),
+        readAllCollection("orders"),
+        readAllCollection("reservations"),
+        readAllCollection("tea_products"),
+        readAllCollection("drinks"),
+        readAllCollection("gift_box_plans"),
+        readAllCollection("finance_overrides")
+      ]);
+      const feeRate = event.wechatFeeRatePercent !== undefined && event.wechatFeeRatePercent !== ""
+        ? Number(event.wechatFeeRatePercent)
+        : Number((settingsRes && settingsRes.settings && settingsRes.settings.wechatFeeRatePercent) ?? 0.54);
+      const report = buildWechatCashbookReport({
+        members,
+        recharges,
+        orders,
+        reservations,
+        teaProducts,
+        drinks,
+        giftBoxPlans,
+        overrides,
+        month: cleanText(event.month, 12),
+        startDate: cleanText(event.startDate, 12),
+        endDate: cleanText(event.endDate, 12),
+        dateField: cleanText(event.dateField, 20) || "settlement",
+        openingBalanceYuan: Number(event.openingBalanceYuan) || 0,
+        wechatFeeRatePercent: Number.isFinite(feeRate) ? feeRate : 0.54
+      });
+      return { ok: true, report };
+    }
+    if (action === "saveFinanceOverride") {
+      const data = event.data && typeof event.data === "object" ? event.data : event;
+      const key = cleanText(data.key, 120);
+      if (!key) {
+        return { ok: false, message: "缺少财务记录标识 key" };
+      }
+      const parseOptionalYuan = (v) => {
+        if (v === undefined || v === null || v === "") return null;
+        const n = Number(v);
+        if (!Number.isFinite(n) || n < 0) return null;
+        return Math.round(n * 100) / 100;
+      };
+      const patch = {
+        key,
+        settlementDate: cleanText(data.settlementDate, 12),
+        settlementMonth: cleanText(data.settlementMonth, 12),
+        summary: cleanText(data.summary, 60),
+        incomeYuan: parseOptionalYuan(data.incomeYuan),
+        expenseYuan: parseOptionalYuan(data.expenseYuan),
+        feeYuan: parseOptionalYuan(data.feeYuan),
+        teaCostYuan: parseOptionalYuan(data.teaCostYuan),
+        boxCostYuan: parseOptionalYuan(data.boxCostYuan),
+        invoiceStatus: cleanText(data.invoiceStatus, 40),
+        remark: cleanText(data.remark, 60),
+        productSummary: cleanText(data.productSummary, 160),
+        updatedBy: caller.username || caller.uid || ""
+      };
+      await upsertRecord("finance_overrides", "key", key, patch);
+      await writeAdminAuditLog(caller, "saveFinanceOverride", {
+        key,
+        settlementDate: patch.settlementDate,
+        settlementMonth: patch.settlementMonth,
+        teaCostYuan: patch.teaCostYuan,
+        boxCostYuan: patch.boxCostYuan,
+        feeYuan: patch.feeYuan,
+        incomeYuan: patch.incomeYuan
+      });
+      return { ok: true, key, override: patch };
     }
 
     return { ok: false, message: "未知后台操作" };

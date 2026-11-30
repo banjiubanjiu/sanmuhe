@@ -10,6 +10,8 @@ import {
   ChevronDown,
   CircleDollarSign,
   ClipboardList,
+  Download,
+  FileSpreadsheet,
   FileText,
   Home,
   Menu,
@@ -30,6 +32,7 @@ import {
   VolumeX,
   X
 } from "@lucide/vue";
+import { exportMemberFinanceXlsx, exportWechatCashbookXlsx } from "./financeExport";
 
 const CONFIG = {
   // 新小程序云环境（wx47e7cc7143682291）
@@ -115,6 +118,7 @@ const navItems = [
   { key: "orders", label: "订单管理", icon: ClipboardList },
   { key: "afterSales", label: "售后管理", icon: BadgeDollarSign },
   { key: "inventory", label: "库存流水", icon: Package },
+  { key: "finance", label: "财务报表", icon: FileSpreadsheet },
   { key: "customers", label: "会员管理", icon: UserRound },
   { key: "recharges", label: "充值记录", icon: BadgeDollarSign },
   { key: "catalog", label: "商品中心", icon: Package },
@@ -127,7 +131,7 @@ const navItems = [
 ];
 
 const navGroups = [
-  { label: "经营工作台", items: ["dashboard", "orders", "afterSales", "inventory"] },
+  { label: "经营工作台", items: ["dashboard", "orders", "afterSales", "inventory", "finance"] },
   { label: "门店服务", items: ["reservations", "signups", "customers", "recharges"] },
   { label: "内容与增长", items: ["catalog", "content", "analytics"] },
   { label: "系统治理", items: ["audit", "notifications", "system", "settings"] }
@@ -174,6 +178,7 @@ const pageTitles = {
   orders: ["订单管理", "待办工作台"],
   afterSales: ["售后管理", ""],
   inventory: ["库存流水", ""],
+  finance: ["财务报表", "会员信息表与微信小程序出纳日记账"],
   customers: ["会员管理", ""],
   recharges: ["充值记录", "会员储值流水（含微信支付与发货状态）"],
   catalog: ["商品中心", "普通商品、固定礼盒与自选礼盒统一管理"],
@@ -193,6 +198,7 @@ const moduleProfiles = {
   orders: { group: "经营", subject: "订单", countLabel: "笔", note: "" },
   afterSales: { group: "经营", subject: "售后", countLabel: "笔", note: "" },
   inventory: { group: "经营", subject: "库存", countLabel: "条", note: "" },
+  finance: { group: "经营", subject: "财务", countLabel: "条", note: "" },
   customers: { group: "门店", subject: "会员", countLabel: "位", note: "" },
   catalog: { group: "商品", subject: "商品", countLabel: "款", note: "" },
   content: { group: "内容", subject: "内容", countLabel: "条", note: "" },
@@ -406,6 +412,7 @@ const emptyGiftBoxForm = () => ({
   category: "礼盒",
   priceMode: "per_brew",
   boxFeeYuan: "18",
+  boxCostYuan: "",
   selectionMode: "double",
   minTypes: 2,
   maxTypes: 2,
@@ -441,6 +448,7 @@ function openGiftBoxEditor(plan) {
       category: plan.category || "礼盒",
       priceMode: plan.priceMode || "per_brew",
       boxFeeYuan: plan.boxFeeFen ? String(plan.boxFeeFen / 100) : "0",
+      boxCostYuan: plan.boxCostFen !== undefined && plan.boxCostFen !== null ? String(plan.boxCostFen / 100) : "",
       selectionMode: selection.mode || "double",
       minTypes: Number(selection.minTypes) || (selection.mode === "double" ? 2 : 1),
       maxTypes: Number(selection.maxTypes) || (selection.mode === "double" ? 2 : 1),
@@ -453,7 +461,8 @@ function openGiftBoxEditor(plan) {
       pool: (plan.pool || []).map((t) => ({
         teaId: t.teaId || "",
         name: t.name || "",
-        priceYuan: t.priceFen ? String(t.priceFen / 100) : ""
+        priceYuan: t.priceFen ? String(t.priceFen / 100) : "",
+        teaCostYuan: t.teaCostFen !== undefined && t.teaCostFen !== null ? String(t.teaCostFen / 100) : ""
       }))
     });
   } else {
@@ -467,7 +476,7 @@ function closeGiftBoxEditor() {
 }
 
 function addGiftPoolRow() {
-  giftBoxForm.pool.push({ teaId: "", name: "", priceYuan: "" });
+  giftBoxForm.pool.push({ teaId: "", name: "", priceYuan: "", teaCostYuan: "" });
 }
 
 function removeGiftPoolRow(index) {
@@ -496,7 +505,10 @@ async function saveGiftBoxPlanForm() {
   const pool = giftBoxForm.pool.map((t, index) => ({
     teaId: String(t.teaId || `${generatedTeaIdPrefix}-${index + 1}`).trim(),
     name: String(t.name || "").trim(),
-    priceFen: Math.round((Number(t.priceYuan) || 0) * 100)
+    priceFen: Math.round((Number(t.priceYuan) || 0) * 100),
+    teaCostFen: t.teaCostYuan !== "" && t.teaCostYuan !== null && t.teaCostYuan !== undefined
+      ? Math.max(0, Math.round((Number(t.teaCostYuan) || 0) * 100))
+      : null
   }));
   if (!pool.length || pool.some((t) => !t.name || t.priceFen <= 0)) {
     showToast("茶池至少一款，且每款需有名称与价格");
@@ -514,6 +526,9 @@ async function saveGiftBoxPlanForm() {
         category: giftBoxForm.category || "礼盒",
         priceMode: giftBoxForm.priceMode,
         boxFeeFen: Math.round((Number(giftBoxForm.boxFeeYuan) || 0) * 100),
+        boxCostFen: giftBoxForm.boxCostYuan !== "" && giftBoxForm.boxCostYuan !== null && giftBoxForm.boxCostYuan !== undefined
+          ? Math.max(0, Math.round((Number(giftBoxForm.boxCostYuan) || 0) * 100))
+          : null,
         selection: {
           mode: giftBoxForm.selectionMode,
           minTypes: Math.max(1, Number(giftBoxForm.minTypes) || 1),
@@ -617,6 +632,9 @@ const actionDialog = reactive({
   expected: "",
   input: "",
   reason: "",
+  productSummary: "",
+  teaCostYuan: "",
+  boxCostYuan: "",
   choice: "",
   choices: [],
   amount: "",
@@ -1571,12 +1589,19 @@ function normalizeCatalogSpecs(raw) {
       const stock = item.stock !== undefined && item.stock !== null && item.stock !== ""
         ? Math.max(0, Number(item.stock) || 0)
         : 0;
-      return {
+      const specRow = {
         label: label.slice(0, 40),
         weight: String(item.weight || "").trim().slice(0, 20),
         price: Math.max(0, Number(item.price) || 0),
         stock
       };
+      if (item.teaCostYuan !== undefined && item.teaCostYuan !== null && item.teaCostYuan !== "") {
+        specRow.teaCostYuan = Math.max(0, Math.round((Number(item.teaCostYuan) || 0) * 100) / 100);
+      }
+      if (item.boxCostYuan !== undefined && item.boxCostYuan !== null && item.boxCostYuan !== "") {
+        specRow.boxCostYuan = Math.max(0, Math.round((Number(item.boxCostYuan) || 0) * 100) / 100);
+      }
+      return specRow;
     })
     .filter(Boolean)
     .slice(0, 12);
@@ -2303,6 +2328,9 @@ function openActionDialog(options) {
     expected: String(options.expected || "").trim(),
     input: String(options.defaultInput || ""),
     reason: "",
+    productSummary: "",
+    teaCostYuan: "",
+    boxCostYuan: "",
     choice: choices[0]?.value || options.defaultChoice || "",
     choices,
     amount: options.defaultAmount != null ? String(options.defaultAmount) : "",
@@ -2392,7 +2420,14 @@ function submitActionDialog() {
       actionDialog.error = "请填写操作原因（如：礼盒 398 元，非目录商品）";
       return;
     }
-    closeActionDialog({ direction: actionDialog.direction, amount, reason });
+    closeActionDialog({
+      direction: actionDialog.direction,
+      amount,
+      reason,
+      productSummary: String(actionDialog.productSummary || "").trim(),
+      teaCostYuan: actionDialog.teaCostYuan === "" ? null : Number(actionDialog.teaCostYuan),
+      boxCostYuan: actionDialog.boxCostYuan === "" ? null : Number(actionDialog.boxCostYuan)
+    });
     return;
   }
   closeActionDialog(true);
@@ -3733,6 +3768,218 @@ async function refreshSummary() {
   }
 }
 
+function currentMonthKey() {
+  return localDateKey().slice(0, 7);
+}
+
+function shiftMonthKey(monthKey, deltaMonths) {
+  const [y, m] = String(monthKey || currentMonthKey()).split("-").map(Number);
+  const d = new Date(y, (m || 1) - 1 + deltaMonths, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+const financeState = reactive({
+  subTab: "members",
+  memberStartMonth: shiftMonthKey(currentMonthKey(), -3),
+  memberEndMonth: currentMonthKey(),
+  memberKeyword: "",
+  memberReport: null,
+  cashbookMonth: currentMonthKey(),
+  cashbookDateField: "settlement",
+  cashbookOpeningBalance: "0",
+  cashbookReport: null,
+  exporting: false
+});
+
+const financeOverrideModal = reactive({
+  open: false,
+  saving: false,
+  kind: "cashbook",
+  key: "",
+  title: "",
+  hint: "",
+  settlementDate: "",
+  settlementMonth: "",
+  summary: "",
+  incomeYuan: "",
+  expenseYuan: "",
+  feeYuan: "",
+  teaCostYuan: "",
+  boxCostYuan: "",
+  invoiceStatus: "",
+  remark: "",
+  productSummary: ""
+});
+
+function financeMonthTitle(monthKey) {
+  const parts = String(monthKey || "").split("-");
+  return parts.length === 2 ? `${parts[0]}年${Number(parts[1])}月` : monthKey;
+}
+
+function financeNumText(val) {
+  if (val === undefined || val === null || val === "") return "";
+  const n = Number(val);
+  if (!Number.isFinite(n)) return "";
+  return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0$/, "");
+}
+
+const filteredFinanceMembers = computed(() => {
+  const report = financeState.memberReport;
+  if (!report || !Array.isArray(report.members)) return [];
+  const kw = String(financeState.memberKeyword || "").trim().toLowerCase();
+  const months = report.months || [];
+  return report.members
+    .filter((member) => {
+      if (!kw) return true;
+      const base = `${member.memberNo} ${member.name} ${member.phone} ${member.cardNo}`.toLowerCase();
+      if (base.includes(kw)) return true;
+      return months.some((m) => {
+        const md = member.months && member.months[m];
+        if (!md) return false;
+        return (md.consumptions || []).some((c) => String(c.productSummary || "").toLowerCase().includes(kw));
+      });
+    })
+    .map((member) => {
+      let rowSpan = 1;
+      months.forEach((m) => {
+        const md = member.months && member.months[m];
+        if (!md) return;
+        rowSpan = Math.max(rowSpan, (md.recharges || []).length, (md.consumptions || []).length, 1);
+      });
+      return { member, rowSpan, subIndices: Array.from({ length: rowSpan }, (_, i) => i) };
+    });
+});
+
+async function loadMemberFinanceReport() {
+  await withLoading("生成会员信息表", async () => {
+    const result = await callFunction("manageOperations", {
+      action: "getMemberFinanceReport",
+      startMonth: financeState.memberStartMonth,
+      endMonth: financeState.memberEndMonth
+    });
+    financeState.memberReport = result.report || null;
+  });
+}
+
+async function loadWechatCashbookReport() {
+  await withLoading("生成微信小程序出纳日记账", async () => {
+    const result = await callFunction("manageOperations", {
+      action: "getWechatCashbookReport",
+      month: financeState.cashbookMonth,
+      dateField: financeState.cashbookDateField,
+      openingBalanceYuan: Number(financeState.cashbookOpeningBalance) || 0
+    });
+    financeState.cashbookReport = result.report || null;
+  });
+}
+
+async function loadFinance() {
+  if (financeState.subTab === "cashbook") {
+    await loadWechatCashbookReport();
+  } else {
+    await loadMemberFinanceReport();
+  }
+}
+
+async function switchFinanceSubTab(tab) {
+  if (!["members", "cashbook"].includes(tab) || financeState.subTab === tab) return;
+  financeState.subTab = tab;
+  await loadFinance();
+}
+
+async function applyMemberFinancePreset(preset) {
+  const cur = currentMonthKey();
+  const avail = (financeState.memberReport && financeState.memberReport.availableMonths) || [];
+  if (preset === "current") {
+    financeState.memberStartMonth = cur;
+    financeState.memberEndMonth = cur;
+  } else if (preset === "recent3") {
+    financeState.memberStartMonth = shiftMonthKey(cur, -2);
+    financeState.memberEndMonth = cur;
+  } else if (preset === "all") {
+    financeState.memberStartMonth = avail.length ? avail[0] : `${cur.slice(0, 4)}-01`;
+    financeState.memberEndMonth = avail.length ? avail[avail.length - 1] : cur;
+  }
+  await loadMemberFinanceReport();
+}
+
+function openFinanceOverrideModal(kind, item, extra = {}) {
+  if (!item || !item.overrideKey) return;
+  Object.assign(financeOverrideModal, {
+    open: true,
+    saving: false,
+    kind,
+    key: item.overrideKey,
+    title: extra.title || "财务数据补录 / 校准",
+    hint: extra.hint || "",
+    settlementDate: item.settlementDate || "",
+    settlementMonth: item.settlementMonth || "",
+    summary: item.summary || "",
+    incomeYuan: item.incomeYuan !== undefined && item.incomeYuan !== null ? String(item.incomeYuan) : "",
+    expenseYuan: item.expenseYuan !== undefined && item.expenseYuan !== null ? String(item.expenseYuan) : "",
+    feeYuan: item.feeYuan !== undefined && item.feeYuan !== null ? String(item.feeYuan) : "",
+    teaCostYuan: item.teaCostYuan !== undefined && item.teaCostYuan !== null ? String(item.teaCostYuan) : "",
+    boxCostYuan: item.boxCostYuan !== undefined && item.boxCostYuan !== null ? String(item.boxCostYuan) : "",
+    invoiceStatus: item.invoiceStatus || "",
+    remark: item.remark || "",
+    productSummary: item.productSummary || ""
+  });
+}
+
+function closeFinanceOverrideModal() {
+  financeOverrideModal.open = false;
+}
+
+async function saveFinanceOverrideForm() {
+  if (!financeOverrideModal.key) return;
+  financeOverrideModal.saving = true;
+  try {
+    await callFunction("manageOperations", {
+      action: "saveFinanceOverride",
+      data: {
+        key: financeOverrideModal.key,
+        settlementDate: financeOverrideModal.settlementDate,
+        settlementMonth: financeOverrideModal.settlementMonth,
+        summary: financeOverrideModal.summary,
+        incomeYuan: financeOverrideModal.incomeYuan === "" ? null : Number(financeOverrideModal.incomeYuan),
+        expenseYuan: financeOverrideModal.expenseYuan === "" ? null : Number(financeOverrideModal.expenseYuan),
+        feeYuan: financeOverrideModal.feeYuan === "" ? null : Number(financeOverrideModal.feeYuan),
+        teaCostYuan: financeOverrideModal.teaCostYuan === "" ? null : Number(financeOverrideModal.teaCostYuan),
+        boxCostYuan: financeOverrideModal.boxCostYuan === "" ? null : Number(financeOverrideModal.boxCostYuan),
+        invoiceStatus: financeOverrideModal.invoiceStatus,
+        remark: financeOverrideModal.remark,
+        productSummary: financeOverrideModal.productSummary
+      }
+    });
+    financeOverrideModal.open = false;
+    showToast("财务校准已保存");
+    await loadFinance();
+  } catch (error) {
+    showToast(error.message || "保存失败");
+  } finally {
+    financeOverrideModal.saving = false;
+  }
+}
+
+async function exportCurrentFinanceXlsx() {
+  financeState.exporting = true;
+  try {
+    if (financeState.subTab === "cashbook") {
+      if (!financeState.cashbookReport) await loadWechatCashbookReport();
+      await exportWechatCashbookXlsx(financeState.cashbookReport);
+      showToast("已导出微信小程序出纳日记账 (.xlsx)");
+    } else {
+      if (!financeState.memberReport) await loadMemberFinanceReport();
+      await exportMemberFinanceXlsx(financeState.memberReport);
+      showToast("已导出会员信息表 (.xlsx)");
+    }
+  } catch (error) {
+    showToast(error.message || "导出 Excel 失败");
+  } finally {
+    financeState.exporting = false;
+  }
+}
+
 async function loadActiveTab(forceRefresh = false) {
   const map = {
     dashboard: loadDashboard,
@@ -3742,6 +3989,7 @@ async function loadActiveTab(forceRefresh = false) {
     orders: loadOrders,
     afterSales: loadAfterSales,
     inventory: loadInventoryLogs,
+    finance: loadFinance,
     reservations: loadReservations,
     signups: loadSignups,
     customers: loadCustomers,
@@ -4861,6 +5109,9 @@ async function adjustMemberBalance() {
       amountYuan: result.amount,
       direction: result.direction,
       reason: result.reason,
+      productSummary: result.productSummary || "",
+      teaCostYuan: result.teaCostYuan,
+      boxCostYuan: result.boxCostYuan,
       requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
     });
     showToast(result.direction === "debit" ? "余额已扣减" : "余额已增加");
@@ -7010,6 +7261,8 @@ onBeforeUnmount(() => {
                           <th>规格名 <em class="req">*</em></th>
                           <th>净含量</th>
                           <th>售价 <em class="req">*</em></th>
+                          <th>茶叶成本</th>
+                          <th v-if="forms.catalog.productType === 'fixed_giftbox'">礼盒成本</th>
                           <th>库存 <em class="req">*</em></th>
                           <th></th>
                         </tr>
@@ -7019,6 +7272,8 @@ onBeforeUnmount(() => {
                           <td><input v-model="spec.label" placeholder="一泡 / 50g" required @change="syncCatalogPriceFromSpecs"></td>
                           <td><input v-model="spec.weight" placeholder="5g"></td>
                           <td><input v-model.number="spec.price" type="number" min="0" step="0.01" required @change="syncCatalogPriceFromSpecs"></td>
+                          <td><input v-model="spec.teaCostYuan" type="number" min="0" step="0.01" placeholder="选填"></td>
+                          <td v-if="forms.catalog.productType === 'fixed_giftbox'"><input v-model="spec.boxCostYuan" type="number" min="0" step="0.01" placeholder="选填"></td>
                           <td><input v-model.number="spec.stock" type="number" min="0" step="1" required @change="syncCatalogStockFromSpecs"></td>
                           <td>
                             <button v-if="forms.catalog.specs.length > 1" type="button" class="ghost-button small danger-text" @click="removeCatalogSpec(index)">删</button>
@@ -7090,6 +7345,10 @@ onBeforeUnmount(() => {
                   <label>
                     <span>价格</span>
                     <input v-model.number="forms.catalog.price" type="number" min="0" step="0.01" placeholder="留空跟随档位价">
+                  </label>
+                  <label>
+                    <span>茶叶成本（元，财务报表用）</span>
+                    <input v-model="forms.catalog.teaCostYuan" type="number" min="0" step="0.01" placeholder="选填，如 8">
                   </label>
                   <p class="wide specs-editor-hint">
                     价格留空时自动用档位价（¥{{ drinkTierPrice }}）；填了则本茶款单独计价。
@@ -7396,6 +7655,7 @@ onBeforeUnmount(() => {
                   </select>
                 </label>
                 <label v-if="giftBoxForm.priceMode === 'per_brew'" class="wide"><span>包装费（元）</span><input v-model="giftBoxForm.boxFeeYuan" type="number" min="0" step="0.01"></label>
+                <label class="wide"><span>礼盒包材成本（元，财务报表用）</span><input v-model="giftBoxForm.boxCostYuan" type="number" min="0" step="0.01" placeholder="选填，如 18"></label>
                 <label class="wide"><span>选择模式</span>
                   <select v-model="giftBoxForm.selectionMode">
                     <option value="single">单选（选 1 款）</option>
@@ -7420,6 +7680,7 @@ onBeforeUnmount(() => {
                 <div v-for="(row, index) in giftBoxForm.pool" :key="index" class="giftbox-pool-row">
                   <input v-model="row.name" placeholder="茶名（如：红茶）">
                   <input v-model="row.priceYuan" type="number" min="0" step="0.01" :placeholder="giftBoxForm.priceMode === 'whole_box' ? '整盒价(元)' : '每泡价(元)'">
+                  <input v-model="row.teaCostYuan" type="number" min="0" step="0.01" :placeholder="giftBoxForm.priceMode === 'whole_box' ? '茶成本(元)' : '每泡成本(元)'">
                   <button class="ghost-button small danger-text" type="button" @click="removeGiftPoolRow(index)">×</button>
                 </div>
               </div>
@@ -8094,6 +8355,345 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
+        <section v-if="state.activeTab === 'finance'" class="finance-workspace" aria-label="财务报表">
+          <div class="finance-toolbar panel-card">
+            <div class="finance-subtabs" role="tablist" aria-label="财务报表类型">
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="financeState.subTab === 'members'"
+                :class="['order-biz-tab', { active: financeState.subTab === 'members' }]"
+                @click="switchFinanceSubTab('members')"
+              >会员信息表</button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="financeState.subTab === 'cashbook'"
+                :class="['order-biz-tab', { active: financeState.subTab === 'cashbook' }]"
+                @click="switchFinanceSubTab('cashbook')"
+              >出纳日记账（微信小程序）</button>
+            </div>
+
+            <div v-if="financeState.subTab === 'members'" class="finance-controls">
+              <label class="finance-inline-field">
+                <span>起始月</span>
+                <input v-model="financeState.memberStartMonth" type="month" @change="loadMemberFinanceReport">
+              </label>
+              <label class="finance-inline-field">
+                <span>结束月</span>
+                <input v-model="financeState.memberEndMonth" type="month" @change="loadMemberFinanceReport">
+              </label>
+              <button type="button" class="ghost-button small" @click="applyMemberFinancePreset('current')">本月</button>
+              <button type="button" class="ghost-button small" @click="applyMemberFinancePreset('recent3')">近3个月</button>
+              <button type="button" class="ghost-button small" @click="applyMemberFinancePreset('all')">全部历史</button>
+              <input v-model="financeState.memberKeyword" class="line-input finance-search" placeholder="筛选会员名 / 产品">
+              <button type="button" class="ghost-button small" @click="loadMemberFinanceReport">刷新</button>
+              <button type="button" class="primary-action small" :disabled="financeState.exporting" @click="exportCurrentFinanceXlsx">
+                <Download :size="14" /> {{ financeState.exporting ? '导出中…' : '导出 Excel (.xlsx)' }}
+              </button>
+            </div>
+
+            <div v-else class="finance-controls">
+              <label class="finance-inline-field">
+                <span>月份</span>
+                <input v-model="financeState.cashbookMonth" type="month" @change="loadWechatCashbookReport">
+              </label>
+              <label class="finance-inline-field">
+                <span>口径</span>
+                <select v-model="financeState.cashbookDateField" @change="loadWechatCashbookReport">
+                  <option value="settlement">按预计到账日（T+2 / T+10）</option>
+                  <option value="paid">按支付日期（对微信账单）</option>
+                </select>
+              </label>
+              <label class="finance-inline-field">
+                <span>上月结存（元）</span>
+                <input v-model="financeState.cashbookOpeningBalance" type="number" step="0.01" class="finance-narrow-input" @change="loadWechatCashbookReport">
+              </label>
+              <button type="button" class="ghost-button small" @click="loadWechatCashbookReport">刷新</button>
+              <button type="button" class="primary-action small" :disabled="financeState.exporting" @click="exportCurrentFinanceXlsx">
+                <Download :size="14" /> {{ financeState.exporting ? '导出中…' : '导出 Excel (.xlsx)' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- ====== 页签 1：会员信息表 ====== -->
+          <template v-if="financeState.subTab === 'members'">
+            <div v-if="financeState.memberReport" class="finance-kpi-grid">
+              <article class="panel-card finance-kpi">
+                <span>区间充值本金</span>
+                <strong>¥{{ money(financeState.memberReport.summary.totalRechargePrincipal) }}</strong>
+                <small>实际新增额度 ¥{{ money(financeState.memberReport.summary.totalActualCredit) }}</small>
+              </article>
+              <article class="panel-card finance-kpi">
+                <span>区间会员消费</span>
+                <strong>¥{{ money(financeState.memberReport.summary.totalConsumption) }}</strong>
+                <small>覆盖 {{ financeState.memberReport.summary.memberCount }} 位会员</small>
+              </article>
+              <article class="panel-card finance-kpi">
+                <span>区间茶叶 / 礼盒成本</span>
+                <strong>¥{{ money(financeState.memberReport.summary.totalTeaCost) }} / ¥{{ money(financeState.memberReport.summary.totalBoxCost) }}</strong>
+                <small v-if="financeState.memberReport.summary.missingCostCount > 0" class="finance-warn-text">尚有 {{ financeState.memberReport.summary.missingCostCount }} 笔待补成本（点格子可补录）</small>
+                <small v-else>所有消费记录均已带成本</small>
+              </article>
+              <article class="panel-card finance-kpi">
+                <span>期末总储值余额</span>
+                <strong>¥{{ money(financeState.memberReport.summary.endingBalance) }}</strong>
+                <small>本金 ¥{{ money(financeState.memberReport.summary.endingPrincipalBalance) }} · 赠送 ¥{{ money(financeState.memberReport.summary.endingBonusBalance) }}</small>
+              </article>
+            </div>
+
+            <article class="panel-card finance-table-card">
+              <div class="finance-table-note">
+                <span>提示：到账月份按微信结算规则（充值 T+2）自动推算；点击任意「到账月份」或「成本」即可手动校准/补录，导出 Excel 自动保留合并表头。</span>
+              </div>
+              <div v-if="financeState.memberReport && filteredFinanceMembers.length" class="finance-table-scroll">
+                <table class="finance-sheet finance-member-sheet">
+                  <thead>
+                    <tr>
+                      <th rowspan="2" class="sticky-col-1">会员编号</th>
+                      <th rowspan="2" class="sticky-col-2">会员名称</th>
+                      <th
+                        v-for="(m, mIdx) in financeState.memberReport.months"
+                        :key="`mh-${m}`"
+                        colspan="11"
+                        :class="['month-group-head', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']"
+                      >{{ financeMonthTitle(m) }}</th>
+                    </tr>
+                    <tr>
+                      <template v-for="(m, mIdx) in financeState.memberReport.months" :key="`ms-${m}`">
+                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">充值时间</th>
+                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">到账月份</th>
+                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">会员充值</th>
+                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">实际额度</th>
+                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">消费额度</th>
+                        <th :class="['col-product', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">消费产品</th>
+                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">茶叶成本</th>
+                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">礼盒成本</th>
+                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">储值余额</th>
+                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">本金余额</th>
+                        <th :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'">赠送余额</th>
+                      </template>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <template v-for="entry in filteredFinanceMembers" :key="entry.member.memberId || entry.member.memberNo">
+                      <tr v-for="subIdx in entry.subIndices" :key="`${entry.member.memberId}-${subIdx}`">
+                        <td v-if="subIdx === 0" :rowspan="entry.rowSpan" class="sticky-col-1 cell-center">{{ entry.member.memberNo }}</td>
+                        <td v-if="subIdx === 0" :rowspan="entry.rowSpan" class="sticky-col-2 cell-name">{{ entry.member.name }}</td>
+                        <template v-for="(m, mIdx) in financeState.memberReport.months" :key="`${entry.member.memberId}-${m}-${subIdx}`">
+                          <template v-if="entry.member.months && entry.member.months[m]">
+                            <!-- 充值列（若该月 <= 1 条充值则跨行合并） -->
+                            <template v-if="subIdx === 0 || (entry.member.months[m].recharges || []).length > 1">
+                              <td
+                                :rowspan="(entry.member.months[m].recharges || []).length <= 1 ? entry.rowSpan : 1"
+                                :class="['cell-center', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']"
+                              >{{ (entry.member.months[m].recharges[subIdx] || {}).rechargeDate || '' }}</td>
+                              <td
+                                :rowspan="(entry.member.months[m].recharges || []).length <= 1 ? entry.rowSpan : 1"
+                                :class="['cell-center', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']"
+                              >
+                                <button
+                                  v-if="entry.member.months[m].recharges[subIdx]"
+                                  type="button"
+                                  class="finance-cell-btn"
+                                  :title="'点击校准到账月份（系统推算：' + entry.member.months[m].recharges[subIdx].estimatedMonth + '）'"
+                                  @click="openFinanceOverrideModal('member_recharge', entry.member.months[m].recharges[subIdx], { title: `${entry.member.name} · 校准到账月份`, hint: `充值日期 ${entry.member.months[m].recharges[subIdx].rechargeDate}，系统按 T+2 推算为 ${entry.member.months[m].recharges[subIdx].estimatedMonth}` })"
+                                >{{ entry.member.months[m].recharges[subIdx].settlementMonth }}</button>
+                              </td>
+                              <td
+                                :rowspan="(entry.member.months[m].recharges || []).length <= 1 ? entry.rowSpan : 1"
+                                :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']"
+                              >{{ financeNumText((entry.member.months[m].recharges[subIdx] || {}).rechargePrincipal) }}</td>
+                              <td
+                                :rowspan="(entry.member.months[m].recharges || []).length <= 1 ? entry.rowSpan : 1"
+                                :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']"
+                              >{{ financeNumText((entry.member.months[m].recharges[subIdx] || {}).actualCredit) }}</td>
+                            </template>
+
+                            <!-- 消费列（逐笔展示） -->
+                            <td :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
+                              {{ financeNumText((entry.member.months[m].consumptions[subIdx] || {}).amount) }}
+                            </td>
+                            <td :class="['col-product', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
+                              {{ (entry.member.months[m].consumptions[subIdx] || {}).productSummary || '' }}
+                            </td>
+                            <td :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
+                              <button
+                                v-if="entry.member.months[m].consumptions[subIdx]"
+                                type="button"
+                                :class="['finance-cell-btn', { missing: entry.member.months[m].consumptions[subIdx].teaCostYuan === null }]"
+                                @click="openFinanceOverrideModal('member_consumption', entry.member.months[m].consumptions[subIdx], { title: `${entry.member.name} · 补录/校准消费成本`, hint: `${entry.member.months[m].consumptions[subIdx].date} · ¥${entry.member.months[m].consumptions[subIdx].amount}` })"
+                              >{{ entry.member.months[m].consumptions[subIdx].teaCostYuan !== null ? financeNumText(entry.member.months[m].consumptions[subIdx].teaCostYuan) : '补录' }}</button>
+                            </td>
+                            <td :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
+                              <button
+                                v-if="entry.member.months[m].consumptions[subIdx]"
+                                type="button"
+                                :class="['finance-cell-btn', { muted: entry.member.months[m].consumptions[subIdx].boxCostYuan === null }]"
+                                @click="openFinanceOverrideModal('member_consumption', entry.member.months[m].consumptions[subIdx], { title: `${entry.member.name} · 补录/校准消费成本`, hint: `${entry.member.months[m].consumptions[subIdx].date} · ¥${entry.member.months[m].consumptions[subIdx].amount}` })"
+                              >{{ entry.member.months[m].consumptions[subIdx].boxCostYuan !== null ? financeNumText(entry.member.months[m].consumptions[subIdx].boxCostYuan) : '—' }}</button>
+                            </td>
+
+                            <!-- 月末余额列（按会员跨行合并） -->
+                            <template v-if="subIdx === 0">
+                              <td :rowspan="entry.rowSpan" :class="['cell-num cell-strong', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
+                                {{ entry.member.months[m].endBalance ? financeNumText(entry.member.months[m].endBalance.balance) : '' }}
+                              </td>
+                              <td :rowspan="entry.rowSpan" :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
+                                {{ entry.member.months[m].endBalance ? financeNumText(entry.member.months[m].endBalance.principalBalance) : '' }}
+                              </td>
+                              <td :rowspan="entry.rowSpan" :class="['cell-num', mIdx % 2 === 0 ? 'month-cell-a' : 'month-cell-b']">
+                                {{ entry.member.months[m].endBalance ? financeNumText(entry.member.months[m].endBalance.bonusBalance) : '' }}
+                              </td>
+                            </template>
+                          </template>
+                        </template>
+                      </tr>
+                    </template>
+                  </tbody>
+                  <tfoot>
+                    <tr class="finance-total-row">
+                      <td colspan="2" class="sticky-col-1 cell-center">合计</td>
+                      <template v-for="(m, mIdx) in financeState.memberReport.months" :key="`mt-${m}`">
+                        <td :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'"></td>
+                        <td :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'"></td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).rechargePrincipal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).actualCredit) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).consumptionTotal) }}</td>
+                        <td :class="mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b'"></td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).teaCostTotal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).boxCostTotal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).endBalanceTotal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).endPrincipalTotal) }}</td>
+                        <td :class="['cell-num', mIdx % 2 === 0 ? 'month-tint-a' : 'month-tint-b']">{{ financeNumText((financeState.memberReport.monthTotals[m] || {}).endBonusTotal) }}</td>
+                      </template>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+              <EmptyState v-else title="暂无会员财务数据" hint="可调整上方起始/结束月份或点击「全部历史」查看。" />
+            </article>
+          </template>
+
+          <!-- ====== 页签 2：出纳日记账（微信小程序） ====== -->
+          <template v-else>
+            <div v-if="financeState.cashbookReport" class="finance-kpi-grid">
+              <article class="panel-card finance-kpi">
+                <span>微信小程序实收合计</span>
+                <strong>¥{{ money(financeState.cashbookReport.summary.totalIncomeYuan) }}</strong>
+                <small>共 {{ financeState.cashbookReport.summary.count }} 笔（不含会员余额消费）</small>
+              </article>
+              <article class="panel-card finance-kpi">
+                <span>客户扫码总额 / 手续费</span>
+                <strong>¥{{ money(financeState.cashbookReport.summary.totalGrossYuan) }}</strong>
+                <small>手续费 ¥{{ money(financeState.cashbookReport.summary.totalFeeYuan) }}（默认费率 {{ financeState.cashbookReport.feeRatePercent }}%）</small>
+              </article>
+              <article class="panel-card finance-kpi">
+                <span>退款支出</span>
+                <strong>¥{{ money(financeState.cashbookReport.summary.totalExpenseYuan) }}</strong>
+                <small>期末结余 ¥{{ money(financeState.cashbookReport.summary.closingBalanceYuan) }}</small>
+              </article>
+              <article class="panel-card finance-kpi">
+                <span>茶叶 / 礼盒成本</span>
+                <strong>¥{{ money(financeState.cashbookReport.summary.totalTeaCostYuan) }} / ¥{{ money(financeState.cashbookReport.summary.totalBoxCostYuan) }}</strong>
+                <small v-if="financeState.cashbookReport.summary.missingCostCount > 0" class="finance-warn-text">{{ financeState.cashbookReport.summary.missingCostCount }} 笔微信买茶单待补成本</small>
+                <small v-else>微信直付成本已完整</small>
+              </article>
+            </div>
+
+            <article class="panel-card finance-table-card">
+              <div class="finance-table-note">
+                <span>口径说明：仅包含微信小程序真实资金流（会员充值、微信直付商品/堂饮/预约、微信退款）；会员余额消费已在充值到账时计入现金，此处不重复计收。</span>
+              </div>
+              <div v-if="financeState.cashbookReport" class="finance-table-scroll">
+                <table class="finance-sheet finance-cashbook-sheet">
+                  <thead>
+                    <tr>
+                      <th>日期</th>
+                      <th>摘要</th>
+                      <th>收入</th>
+                      <th>支出</th>
+                      <th>余额</th>
+                      <th>发票情况</th>
+                      <th>备注</th>
+                      <th>客户扫码</th>
+                      <th>手续费</th>
+                      <th>茶叶成本</th>
+                      <th>礼盒成本</th>
+                      <th class="col-product">销售产品</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr class="finance-opening-row">
+                      <td class="cell-center">—</td>
+                      <td><strong>上月结存</strong></td>
+                      <td></td>
+                      <td></td>
+                      <td class="cell-num cell-strong">{{ money(financeState.cashbookReport.openingBalanceYuan) }}</td>
+                      <td></td>
+                      <td></td>
+                      <td></td>
+                      <td></td>
+                      <td></td>
+                      <td></td>
+                      <td></td>
+                      <td></td>
+                    </tr>
+                    <tr v-for="row in financeState.cashbookReport.rows" :key="row.overrideKey">
+                      <td class="cell-center">
+                        <div>{{ row.date }}</div>
+                        <small v-if="row.paidDate && row.paidDate !== row.date" class="finance-subdate">付 {{ row.paidDate.slice(5) }}</small>
+                      </td>
+                      <td>{{ row.summary }}</td>
+                      <td class="cell-num">{{ row.incomeYuan > 0 ? money(row.incomeYuan) : '' }}</td>
+                      <td class="cell-num finance-expense-text">{{ row.expenseYuan > 0 ? money(row.expenseYuan) : '' }}</td>
+                      <td class="cell-num cell-strong">{{ money(row.balanceYuan) }}</td>
+                      <td class="cell-center">{{ row.invoiceStatus }}</td>
+                      <td class="cell-center">{{ row.remark }}</td>
+                      <td class="cell-num">{{ row.grossYuan > 0 ? money(row.grossYuan) : '' }}</td>
+                      <td class="cell-num">{{ row.feeYuan > 0 ? money(row.feeYuan) : '' }}</td>
+                      <td class="cell-num">
+                        <span v-if="row.teaCostYuan !== null">{{ financeNumText(row.teaCostYuan) }}</span>
+                        <span v-else-if="row.costSource === 'missing'" class="finance-warn-text">待补</span>
+                      </td>
+                      <td class="cell-num">{{ row.boxCostYuan !== null ? financeNumText(row.boxCostYuan) : '' }}</td>
+                      <td class="col-product">{{ row.productSummary }}</td>
+                      <td class="cell-center">
+                        <button
+                          type="button"
+                          class="ghost-button small"
+                          @click="openFinanceOverrideModal('cashbook', row, { title: '校准出纳流水', hint: `${row.summary} · 支付日 ${row.paidDate} · 系统推算到账 ${row.estimatedDate}` })"
+                        >校准</button>
+                      </td>
+                    </tr>
+                    <tr v-if="!financeState.cashbookReport.rows.length">
+                      <td colspan="13" class="cell-center finance-empty-row">本月暂无微信小程序资金流水，可切换其他月份或改按「支付日期」查看。</td>
+                    </tr>
+                  </tbody>
+                  <tfoot>
+                    <tr class="finance-total-row">
+                      <td></td>
+                      <td>本月合计</td>
+                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalIncomeYuan) }}</td>
+                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalExpenseYuan) }}</td>
+                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.closingBalanceYuan) }}</td>
+                      <td></td>
+                      <td></td>
+                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalGrossYuan) }}</td>
+                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalFeeYuan) }}</td>
+                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalTeaCostYuan) }}</td>
+                      <td class="cell-num">{{ money(financeState.cashbookReport.summary.totalBoxCostYuan) }}</td>
+                      <td></td>
+                      <td></td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </article>
+          </template>
+        </section>
+
         <section v-if="state.activeTab === 'analytics'" class="analytics-layout" aria-label="经营数据统计">
           <header class="panel-card analytics-command">
             <div>
@@ -8485,6 +9085,7 @@ onBeforeUnmount(() => {
                 <label><span>三档会员</span><input v-model="state.settings.levelThreeName"></label>
                 <label><span>三档门槛</span><input v-model.number="state.settings.levelThreeMinSpend" type="number" min="0"></label>
                 <label><span>三档折扣</span><input v-model.number="state.settings.levelThreeDiscountRate" type="number" min="0.01" max="1" step="0.01"></label>
+                <label><span>微信支付手续费率（%）</span><input v-model.number="state.settings.wechatFeeRatePercent" type="number" min="0" max="10" step="0.01" placeholder="默认 0.54"></label>
               </div>
               <div class="settings-subsection">
                 <h3>会员储值档位</h3>
@@ -8644,6 +9245,90 @@ onBeforeUnmount(() => {
         </section>
       </section>
 
+      <div v-if="financeOverrideModal.open" class="action-dialog-backdrop" @click.self="closeFinanceOverrideModal">
+        <form class="action-dialog" role="dialog" aria-modal="true" :aria-label="financeOverrideModal.title" @submit.prevent="saveFinanceOverrideForm" @keydown.esc.prevent="closeFinanceOverrideModal">
+          <span class="dialog-kicker">FINANCE OVERRIDE</span>
+          <h2>{{ financeOverrideModal.title }}</h2>
+          <p v-if="financeOverrideModal.hint">{{ financeOverrideModal.hint }}</p>
+          <template v-if="financeOverrideModal.kind === 'member_recharge'">
+            <label class="wide">
+              <span>实际到账月份（YYYY-MM）</span>
+              <input v-model="financeOverrideModal.settlementMonth" type="month">
+            </label>
+            <label class="wide">
+              <span>实际到账日期（选填，同步影响出纳日记账）</span>
+              <input v-model="financeOverrideModal.settlementDate" type="date">
+            </label>
+          </template>
+          <template v-else-if="financeOverrideModal.kind === 'member_consumption'">
+            <label class="wide">
+              <span>消费产品说明</span>
+              <input v-model="financeOverrideModal.productSummary" placeholder="如：白茶2罐、单丛礼盒2盒">
+            </label>
+            <div class="dialog-cost-row">
+              <label>
+                <span>茶叶成本（元）</span>
+                <input v-model="financeOverrideModal.teaCostYuan" type="number" min="0" step="0.01" placeholder="留空则按商品库">
+              </label>
+              <label>
+                <span>礼盒成本（元）</span>
+                <input v-model="financeOverrideModal.boxCostYuan" type="number" min="0" step="0.01" placeholder="0">
+              </label>
+            </div>
+          </template>
+          <template v-else>
+            <div class="dialog-cost-row">
+              <label>
+                <span>实际到账日期</span>
+                <input v-model="financeOverrideModal.settlementDate" type="date">
+              </label>
+              <label>
+                <span>摘要</span>
+                <input v-model="financeOverrideModal.summary" placeholder="会员充值到账 / 销售茶叶">
+              </label>
+            </div>
+            <div class="dialog-cost-row">
+              <label>
+                <span>实际收入（元，留空自动算）</span>
+                <input v-model="financeOverrideModal.incomeYuan" type="number" min="0" step="0.01">
+              </label>
+              <label>
+                <span>手续费（元，留空按费率算）</span>
+                <input v-model="financeOverrideModal.feeYuan" type="number" min="0" step="0.01">
+              </label>
+            </div>
+            <div class="dialog-cost-row">
+              <label>
+                <span>茶叶成本（元）</span>
+                <input v-model="financeOverrideModal.teaCostYuan" type="number" min="0" step="0.01">
+              </label>
+              <label>
+                <span>礼盒成本（元）</span>
+                <input v-model="financeOverrideModal.boxCostYuan" type="number" min="0" step="0.01">
+              </label>
+            </div>
+            <div class="dialog-cost-row">
+              <label>
+                <span>发票情况</span>
+                <input v-model="financeOverrideModal.invoiceStatus" placeholder="如：有发票 / 未开票">
+              </label>
+              <label>
+                <span>备注</span>
+                <input v-model="financeOverrideModal.remark" placeholder="微信小程序">
+              </label>
+            </div>
+            <label class="wide">
+              <span>销售产品 / 会员名</span>
+              <input v-model="financeOverrideModal.productSummary">
+            </label>
+          </template>
+          <div class="dialog-actions">
+            <button class="secondary-action" type="button" @click="closeFinanceOverrideModal">取消</button>
+            <button class="primary-action" type="submit" :disabled="financeOverrideModal.saving">{{ financeOverrideModal.saving ? '保存中…' : '保存校准' }}</button>
+          </div>
+        </form>
+      </div>
+
       <div v-if="actionDialog.open" class="action-dialog-backdrop" @click.self="cancelActionDialog">
         <form class="action-dialog" role="dialog" aria-modal="true" :aria-label="actionDialog.title" @submit.prevent="submitActionDialog" @keydown.esc.prevent="cancelActionDialog">
           <span class="dialog-kicker">{{ actionDialog.mode === "reason" || actionDialog.mode === "choice_reason" || actionDialog.mode === "balance_adjust" ? "Audit Required" : "Risk Control" }}</span>
@@ -8678,6 +9363,22 @@ onBeforeUnmount(() => {
             <span>金额（元）</span>
             <input v-model="actionDialog.amount" type="number" min="0.01" step="0.01" placeholder="请输入调整金额">
           </label>
+          <template v-if="actionDialog.mode === 'balance_adjust' && actionDialog.direction === 'debit'">
+            <label class="wide">
+              <span>消费产品（选填，进入《会员信息表》）</span>
+              <input v-model="actionDialog.productSummary" placeholder="如：纳福礼盒+花香大红袍20泡">
+            </label>
+            <div class="dialog-cost-row">
+              <label>
+                <span>茶叶成本（元，选填）</span>
+                <input v-model="actionDialog.teaCostYuan" type="number" min="0" step="0.01" placeholder="0">
+              </label>
+              <label>
+                <span>礼盒成本（元，选填）</span>
+                <input v-model="actionDialog.boxCostYuan" type="number" min="0" step="0.01" placeholder="0">
+              </label>
+            </div>
+          </template>
           <label v-if="actionDialog.mode === 'reason' || actionDialog.mode === 'choice_reason' || actionDialog.mode === 'balance_adjust'" class="wide">
             <span>操作原因</span>
             <textarea v-model="actionDialog.reason" rows="4" placeholder="写清楚业务原因，后续会进入审计日志"></textarea>

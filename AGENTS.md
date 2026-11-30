@@ -7,13 +7,18 @@
 上传命令（在 `sanmuhe-miniprogram/` 目录执行）：
 
 ```bash
-VERSION="1.10.2" DESC="变更摘要" node ../scripts/upload-trial-miniprogram.mjs
+# 默认在 sanmuhe-miniprogram/package.json 基础上自动末位 +1（如 1.10.2 → 1.10.3）
+DESC="变更摘要" node ../scripts/upload-trial-miniprogram.mjs
+# 如需显式指定版本号或升次/主版本
+VERSION="1.11.0" DESC="变更摘要" node ../scripts/upload-trial-miniprogram.mjs
+BUMP="minor" DESC="变更摘要" node ../scripts/upload-trial-miniprogram.mjs
 ```
 
 规则：
 
-- **版本号以用户指定为准**（用户说「版本号 1.08」就用 `1.08`）。用户未指定时**不要**自作主张用日期版本号，先确认或询问；上传脚本默认 `0.1.<yyyymmdd>` 仅作兜底。
-- 每次上传后**立即更新本节的「当前版本」与变更摘要**，避免下次搞混。
+- **默认自动递增版本号**：用户未指定版本号时，直接基于 `sanmuhe-miniprogram/package.json` 的 `version` 自动末位 +1（如 `1.10.2 → 1.10.3`），不再每次向用户询问；若用户显式指定版本号（如「版本号 1.11.0」），则通过 `VERSION=...` 以用户指定为准。
+- 上传脚本会在**上传成功后**自动把新版本号同步回 `sanmuhe-miniprogram/package.json`、`sanmuhe-miniprogram/config/version.js` 与本节「当前版本」，避免漏记。
+- 查询线上真实运行版本：`node scripts/check-live-version.mjs`（读取本地版本 + 查 `getCatalog` `getReleaseInfo`，依赖线上小程序启动时静默上报的 `app_meta` 集合）。
 - 通常不要重复使用版本号；若用户明确指定则以用户要求为准。已用：`0.1.20260828`、`0.1.20260829`、`0.1.20260830`（可忽略）、`1.08`（含礼盒丢失 bug，勿用）、`1.09`（含完整礼盒展示、图片、自选茶卡无缩略图和无产地占位修复）、`1.10.2`（当前，已按用户要求重传；含图片切换优化、页面分享体验与云图片封面修复）。
 - 上传 ≠ 发布：设体验版需在公众平台「版本管理 → 选为体验版」；顾客生效需「提审 → 发布」。
 - 上传前先跑 `node --check` 校验改动过的 JS；包体超限时先查 `du -h --max-depth=1`。

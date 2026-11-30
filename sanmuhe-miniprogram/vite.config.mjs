@@ -16,7 +16,8 @@ export default defineConfig({
   resolve: {
     alias: {
       vue: resolve(nodeModules, "vue"),
-      "@lucide/vue": resolve(nodeModules, "@lucide/vue")
+      "@lucide/vue": resolve(nodeModules, "@lucide/vue"),
+      exceljs: resolve(nodeModules, "exceljs/dist/exceljs.min.js")
     },
     preserveSymlinks: true
   },

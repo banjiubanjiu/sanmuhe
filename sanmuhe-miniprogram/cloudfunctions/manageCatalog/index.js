@@ -464,6 +464,16 @@ function normalizePayload(collection, payload) {
   if (source.price !== undefined) {
     data.price = Math.max(0, Number(source.price) || 0);
   }
+  if (source.teaCostYuan !== undefined) {
+    data.teaCostYuan = source.teaCostYuan === "" || source.teaCostYuan === null
+      ? null
+      : Math.max(0, Math.round((Number(source.teaCostYuan) || 0) * 100) / 100);
+  }
+  if (source.boxCostYuan !== undefined) {
+    data.boxCostYuan = source.boxCostYuan === "" || source.boxCostYuan === null
+      ? null
+      : Math.max(0, Math.round((Number(source.boxCostYuan) || 0) * 100) / 100);
+  }
   if (source.stock !== undefined) {
     data.stock = Math.max(0, Number(source.stock) || 0);
   }
@@ -525,6 +535,12 @@ function normalizePayload(collection, payload) {
         // 每规格各自库存（行业默认：独立 SKU 库存）
         stock: Math.max(0, Number(item.stock) || 0)
       };
+      if (item.teaCostYuan !== undefined && item.teaCostYuan !== "" && item.teaCostYuan !== null) {
+        spec.teaCostYuan = Math.max(0, Math.round((Number(item.teaCostYuan) || 0) * 100) / 100);
+      }
+      if (item.boxCostYuan !== undefined && item.boxCostYuan !== "" && item.boxCostYuan !== null) {
+        spec.boxCostYuan = Math.max(0, Math.round((Number(item.boxCostYuan) || 0) * 100) / 100);
+      }
       if (item.lockedStock !== undefined) {
         spec.lockedStock = Math.max(0, Number(item.lockedStock) || 0);
       }
@@ -573,6 +589,8 @@ function validateCatalogPayload(collection, payload, source = {}, options = {}) 
 
   [
     ["price", "价格", 0, undefined],
+    ["teaCostYuan", "茶叶成本", 0, undefined],
+    ["boxCostYuan", "礼盒成本", 0, undefined],
     ["stock", "库存", 0, undefined],
     ["lockedStock", "锁定库存", 0, undefined],
     ["soldStock", "已售库存", 0, undefined],

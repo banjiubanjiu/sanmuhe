@@ -49,7 +49,7 @@
       <!-- 未开通 / 读取中：轻提示 -->
       <view wx:else class="guest-tip-block">
         <text wx:if="{{!memberStatusReady}}">会员状态读取中…</text>
-        <text wx:else>充 500 送 100 · 充 1000 送 250</text>
+        <text wx:else>{{guestPlanTip}}</text>
       </view>
     </view>
   </view>
@@ -196,7 +196,7 @@
           bindtap="selectPlan"
         >
           <view class="sheet-plan-principal">¥{{item.principalDisplay}}</view>
-          <view class="sheet-plan-bonus">送 {{item.bonusDisplay}}</view>
+          <view wx:if="{{item.hasBonus}}" class="sheet-plan-bonus">送 {{item.bonusDisplay}}</view>
         </view>
       </view>
       <button

@@ -50,6 +50,12 @@ function normalizeTrustedSpecs(item) {
         label,
         price: Math.max(0, Number(spec.price) || 0)
       };
+      if (spec.teaCostYuan !== undefined && spec.teaCostYuan !== null && spec.teaCostYuan !== "") {
+        row.teaCostYuan = Math.max(0, Number(spec.teaCostYuan) || 0);
+      }
+      if (spec.boxCostYuan !== undefined && spec.boxCostYuan !== null && spec.boxCostYuan !== "") {
+        row.boxCostYuan = Math.max(0, Number(spec.boxCostYuan) || 0);
+      }
       if (spec.stock !== undefined && spec.stock !== null && spec.stock !== "") {
         row.stock = Math.max(0, Number(spec.stock) || 0);
         row.lockedStock = Math.max(0, Number(spec.lockedStock) || 0);
@@ -149,6 +155,8 @@ function sanitizeGiftBox(plan, item, quantity) {
   const seen = new Set();
   const selectionOut = [];
   let contentFen = 0;
+  let teaCostFen = 0;
+  let hasTeaCost = false;
   for (const teaId of expanded) {
     const tea = poolById.get(teaId);
     if (!tea) {
@@ -159,17 +167,28 @@ function sanitizeGiftBox(plan, item, quantity) {
     }
     seen.add(teaId);
     const priceFen = Math.max(0, Math.round(Number(tea.priceFen) || 0));
+    const unitTeaCostFen = tea.teaCostFen !== undefined && tea.teaCostFen !== null && tea.teaCostFen !== ""
+      ? Math.max(0, Math.round(Number(tea.teaCostFen) || 0))
+      : null;
+    if (unitTeaCostFen !== null) {
+      hasTeaCost = true;
+      teaCostFen += mode === "whole_box" ? unitTeaCostFen : unitTeaCostFen * brewsPerType;
+    }
     selectionOut.push({
       teaId,
       name: cleanText(tea.name, 60),
       image: cleanText(tea.image, 500),
       brews: brewsPerType,
       priceFen,
+      teaCostFen: unitTeaCostFen,
       subTotalFen: mode === "whole_box" ? priceFen : priceFen * brewsPerType
     });
     contentFen += mode === "whole_box" ? priceFen : priceFen * brewsPerType;
   }
   const boxFeeFen = mode === "per_brew" ? Math.max(0, Math.round(Number(plan.boxFeeFen) || 0)) : 0;
+  const boxCostFen = plan.boxCostFen !== undefined && plan.boxCostFen !== null && plan.boxCostFen !== ""
+    ? Math.max(0, Math.round(Number(plan.boxCostFen) || 0))
+    : null;
   const totalFen = contentFen + boxFeeFen;
   if (totalFen <= 0) {
     throw new Error("礼盒价格异常，请重新选择");
@@ -177,9 +196,12 @@ function sanitizeGiftBox(plan, item, quantity) {
 
   return {
     price: totalFen / 100,
+    lineTotal: (totalFen * quantity) / 100,
     selection: selectionOut,
     contentFen,
     boxFeeFen,
+    teaCostYuan: hasTeaCost ? Math.round(teaCostFen) / 100 : null,
+    boxCostYuan: boxCostFen !== null ? Math.round(boxCostFen) / 100 : null,
     totalFen
   };
 }
@@ -382,10 +404,14 @@ async function findTrustedDrinkTier(id) {
       const unit = cleanText(tier.unit || tier.badge, 40) || "道";
       // 茶品可单独定价：name -> price 映射，下单时按所选茶款覆盖档位价
       const teaPriceMap = {};
+      const teaCostMap = {};
       teas.forEach((tea) => {
         const name = cleanText(tea.name, 40);
         const p = Math.max(0, Number(tea.price) || 0);
         if (name && p > 0) teaPriceMap[name] = p;
+        if (name && tea.teaCostYuan !== undefined && tea.teaCostYuan !== null && tea.teaCostYuan !== "") {
+          teaCostMap[name] = Math.max(0, Number(tea.teaCostYuan) || 0);
+        }
       });
       return {
         collection: "product_categories",
@@ -393,10 +419,15 @@ async function findTrustedDrinkTier(id) {
         id: tier.id,
         name: cleanText(tier.name, 80),
         price: Math.max(0, Number(tier.price) || 0),
+        teaCostYuan: tier.teaCostYuan !== undefined && tier.teaCostYuan !== null && tier.teaCostYuan !== ""
+          ? Math.max(0, Number(tier.teaCostYuan) || 0)
+          : null,
+        boxCostYuan: null,
         unit,
         notes: teas.map((item) => cleanText(item.name, 40)).filter(Boolean).join(" / "),
         teaGroups,
         teaPriceMap,
+        teaCostMap,
         specs: [],
         image: cleanText(tier.thumb || tier.image, 500),
         stock: undefined,
@@ -462,6 +493,12 @@ async function findTrustedItem(type, id) {
         id: item.id,
         name: cleanText(item.name, 80),
         price: Math.max(0, Number(item.price) || 0),
+        teaCostYuan: item.teaCostYuan !== undefined && item.teaCostYuan !== null && item.teaCostYuan !== ""
+          ? Math.max(0, Number(item.teaCostYuan) || 0)
+          : null,
+        boxCostYuan: item.boxCostYuan !== undefined && item.boxCostYuan !== null && item.boxCostYuan !== ""
+          ? Math.max(0, Number(item.boxCostYuan) || 0)
+          : null,
         unit: cleanText(item.unit, 40),
         notes: cleanText(item.notes, 500),
         teaGroups: Array.isArray(item.teaGroups) ? item.teaGroups : [],
@@ -500,19 +537,28 @@ async function sanitizeItems(items) {
 
     if (type === "giftbox") {
       const giftBox = sanitizeGiftBox(trusted.giftBox, item, quantity);
-      subtotal += giftBox.lineTotal;
+      const giftLineTotal = Math.round(giftBox.price * quantity * 100) / 100;
+      subtotal += giftLineTotal;
       const cleanGiftItem = {
         id,
         type: "giftbox",
         name: trusted.name,
         price: giftBox.price,
         quantity,
-        lineTotal: giftBox.lineTotal,
+        lineTotal: giftLineTotal,
         options: {
           giftSelection: giftBox.selection,
           unit: "盒"
         }
       };
+      if (giftBox.teaCostYuan !== null) {
+        cleanGiftItem.teaCostYuan = giftBox.teaCostYuan;
+        cleanGiftItem.lineTeaCostYuan = Math.round(giftBox.teaCostYuan * quantity * 100) / 100;
+      }
+      if (giftBox.boxCostYuan !== null) {
+        cleanGiftItem.boxCostYuan = giftBox.boxCostYuan;
+        cleanGiftItem.lineBoxCostYuan = Math.round(giftBox.boxCostYuan * quantity * 100) / 100;
+      }
       if (trusted.image) {
         cleanGiftItem.image = trusted.image;
       }
@@ -534,6 +580,21 @@ async function sanitizeItems(items) {
     const lineTotal = price * quantity;
     subtotal += lineTotal;
 
+    let unitTeaCost = null;
+    let unitBoxCost = null;
+    if (type === "tea") {
+      const resolvedSpec = resolveTeaSpec(trusted, options && options.unit);
+      unitTeaCost = resolvedSpec && resolvedSpec.teaCostYuan !== undefined ? resolvedSpec.teaCostYuan : trusted.teaCostYuan;
+      unitBoxCost = resolvedSpec && resolvedSpec.boxCostYuan !== undefined ? resolvedSpec.boxCostYuan : trusted.boxCostYuan;
+    } else if (type === "drink") {
+      const choiceName = cleanText(options && options.teaChoice, 40);
+      if (choiceName && trusted.teaCostMap && trusted.teaCostMap[choiceName] !== undefined) {
+        unitTeaCost = trusted.teaCostMap[choiceName];
+      } else {
+        unitTeaCost = trusted.teaCostYuan;
+      }
+    }
+
     const cleanItem = {
       id,
       type,
@@ -543,6 +604,14 @@ async function sanitizeItems(items) {
       lineTotal,
       options
     };
+    if (unitTeaCost !== null && unitTeaCost !== undefined) {
+      cleanItem.teaCostYuan = Math.round(Number(unitTeaCost) * 100) / 100;
+      cleanItem.lineTeaCostYuan = Math.round(cleanItem.teaCostYuan * quantity * 100) / 100;
+    }
+    if (unitBoxCost !== null && unitBoxCost !== undefined) {
+      cleanItem.boxCostYuan = Math.round(Number(unitBoxCost) * 100) / 100;
+      cleanItem.lineBoxCostYuan = Math.round(cleanItem.boxCostYuan * quantity * 100) / 100;
+    }
     if (trusted.image) {
       cleanItem.image = trusted.image;
     }

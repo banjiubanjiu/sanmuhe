@@ -302,16 +302,19 @@ async function getMember(openid, settings) {
 }
 
 function serializePlan(item) {
+  const principalFen = integer(item.principalFen);
+  const bonusFen = integer(item.bonusFen);
+  const totalFen = principalFen + bonusFen;
   return {
     id: item.id,
     title: item.title,
     description: item.description,
-    principalFen: integer(item.principalFen),
-    bonusFen: integer(item.bonusFen),
-    totalFen: integer(item.totalFen || integer(item.principalFen) + integer(item.bonusFen)),
-    principal: money(item.principalFen),
-    bonus: money(item.bonusFen),
-    total: money(item.totalFen || integer(item.principalFen) + integer(item.bonusFen))
+    principalFen,
+    bonusFen,
+    totalFen,
+    principal: money(principalFen),
+    bonus: money(bonusFen),
+    total: money(totalFen)
   };
 }
 
@@ -366,7 +369,7 @@ async function listMembershipPlans() {
     .limit(20)
     .get();
   return (result.data || [])
-    .filter((item) => item && item.enabled !== false && item.id)
+    .filter((item) => item && item.enabled !== false && item.id && integer(item.principalFen) > 0)
     .map((item) => serializePlan(item));
 }
 
@@ -617,6 +620,9 @@ async function activateMember(openid, event, settings) {
 }
 
 async function simulateRecharge(openid, event, settings) {
+  if (String(process.env.REAL_PAYMENT_ENABLED || "").toLowerCase() === "true") {
+    return { ok: false, message: "正式支付已开启，请使用微信支付充值" };
+  }
   if (!isTestOpenid(openid)) {
     return { ok: false, message: "当前账号未开启测试充值权限" };
   }
